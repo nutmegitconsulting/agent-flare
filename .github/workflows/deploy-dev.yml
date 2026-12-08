@@ -1,0 +1,55 @@
+name: Deploy dev
+
+# Dev pipeline for the dev-agent-flare fork. Deploys the agent-flare Worker to the
+# development environment on pushes to main (and manually). Prod deploys happen in the
+# upstream repo only, after a reviewed merge to main — this workflow never touches prod.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment: development
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+
+      - name: Render wrangler config
+        run: node scripts/render-wrangler.mjs
+        env:
+          AF_WORKER_NAME: ${{ vars.AF_WORKER_NAME }}
+          AF_HOSTNAME: ${{ vars.AF_HOSTNAME }}
+          ACCESS_TEAM_DOMAIN: ${{ vars.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD_TAG: ${{ vars.ACCESS_AUD_TAG }}
+          AF_KV_ID: ${{ vars.AF_KV_ID }}
+          AF_R2_BUCKET: ${{ vars.AF_R2_BUCKET }}
+          AF_ADMIN_EMAILS: ${{ vars.AF_ADMIN_EMAILS }}
+          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ vars.AF_LOCAL_INFERENCE_SERVICE_ID }}
+          AF_MAX_INSTANCES: ${{ vars.AF_MAX_INSTANCES }}
+          AF_INSTANCE_TYPE: ${{ vars.AF_INSTANCE_TYPE }}
+
+      - name: Ensure MASTER_KEY worker secret
+        run: printf '%s' "$MASTER_KEY" | npx wrangler secret put MASTER_KEY
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          MASTER_KEY: ${{ secrets.MASTER_KEY }}
+
+      - name: Deploy
+        run: npm run deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
