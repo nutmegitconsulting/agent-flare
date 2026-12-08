@@ -30,16 +30,16 @@ jobs:
       - name: Render wrangler config
         run: node scripts/render-wrangler.mjs
         env:
-          AF_WORKER_NAME: ${{ vars.AF_WORKER_NAME }}
-          AF_HOSTNAME: ${{ vars.AF_HOSTNAME }}
-          ACCESS_TEAM_DOMAIN: ${{ vars.ACCESS_TEAM_DOMAIN }}
-          ACCESS_AUD_TAG: ${{ vars.ACCESS_AUD_TAG }}
-          AF_KV_ID: ${{ vars.AF_KV_ID }}
-          AF_R2_BUCKET: ${{ vars.AF_R2_BUCKET }}
-          AF_ADMIN_EMAILS: ${{ vars.AF_ADMIN_EMAILS }}
-          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ vars.AF_LOCAL_INFERENCE_SERVICE_ID }}
-          AF_MAX_INSTANCES: ${{ vars.AF_MAX_INSTANCES }}
-          AF_INSTANCE_TYPE: ${{ vars.AF_INSTANCE_TYPE }}
+          AF_WORKER_NAME: ${{ secrets.AF_WORKER_NAME }}
+          AF_HOSTNAME: ${{ secrets.AF_HOSTNAME }}
+          ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD_TAG: ${{ secrets.ACCESS_AUD_TAG }}
+          AF_KV_ID: ${{ secrets.AF_KV_ID }}
+          AF_R2_BUCKET: ${{ secrets.AF_R2_BUCKET }}
+          AF_ADMIN_EMAILS: ${{ secrets.AF_ADMIN_EMAILS }}
+          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
+          AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
+          AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
 
       - name: Ensure MASTER_KEY worker secret
         run: printf '%s' "$MASTER_KEY" | npx wrangler secret put MASTER_KEY
