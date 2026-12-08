@@ -7,6 +7,7 @@
 //                      (0.5,4096,16000); default standard-2
 //   AF_IMAGE   a pushed registry image to run instead of building ./Dockerfile
 //   AF_DEV_SANDBOX_WORKER  optional: sidecar Worker name; enables the per-user dev-sandbox feature
+//   AF_LOCAL_INFERENCE_SERVICE_ID  optional: Workers VPC Service ID; enables the private inference endpoint
 //   AF_WRANGLER_OUT   file to write; default wrangler.jsonc
 import { readFileSync, writeFileSync } from "node:fs";
 
@@ -53,6 +54,21 @@ if (env.AF_DEV_SANDBOX_WORKER) {
   text = text.replace('"service": "DEV_SANDBOX_WORKER_NAME"', `"service": "${env.AF_DEV_SANDBOX_WORKER}"`);
 } else {
   text = text.slice(0, blockStart) + text.slice(blockEnd + "// END_DEV_SANDBOX".length);
+}
+
+// Optional local-inference VPC Service binding: rendered in with the service ID,
+// or stripped entirely when AF_LOCAL_INFERENCE_SERVICE_ID is unset (feature off).
+const liStart = text.indexOf("// BEGIN_LOCAL_INFERENCE");
+const liEnd = text.indexOf("// END_LOCAL_INFERENCE");
+if (liStart === -1 || liEnd === -1) throw new Error("template no longer contains the local-inference block");
+if (env.AF_LOCAL_INFERENCE_SERVICE_ID) {
+  if (!/^[0-9a-fA-F-]{36}$/.test(env.AF_LOCAL_INFERENCE_SERVICE_ID.trim())) {
+    console.error(`AF_LOCAL_INFERENCE_SERVICE_ID "${env.AF_LOCAL_INFERENCE_SERVICE_ID}" does not look like a service ID (UUID)`);
+    process.exit(1);
+  }
+  text = text.replace('"service_id": "LOCAL_INFERENCE_SERVICE_ID"', `"service_id": "${env.AF_LOCAL_INFERENCE_SERVICE_ID.trim()}"`);
+} else {
+  text = text.slice(0, liStart) + text.slice(liEnd + "// END_LOCAL_INFERENCE".length);
 }
 
 for (const [from, to] of replacements) {
