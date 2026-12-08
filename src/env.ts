@@ -8,6 +8,14 @@ export interface Env {
    * plugin env is shipped, and the gateway answers 503.
    */
   DEV_SANDBOX?: Fetcher;
+  /**
+   * Optional: a Workers VPC Service pointing at an HTTP inference endpoint on
+   * a private network (e.g. a LAN box behind cloudflared). Bound = Hermes can
+   * reach it through the container's outbound intercept at
+   * http://local-inference.internal; unbound = no intercept is registered.
+   * The host/port live in the VPC Service definition, not here.
+   */
+  LOCAL_INFERENCE?: Fetcher;
   /** Snapshots, indexes, templates and assignments. No secrets. */
   BACKUP_BUCKET: R2Bucket;
   /** Per-user secrets, always encrypted with MASTER_KEY. See secrets.ts. */

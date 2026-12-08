@@ -50,6 +50,14 @@
   // BEGIN_DEV_SANDBOX
   "services": [{ "binding": "DEV_SANDBOX", "service": "DEV_SANDBOX_WORKER_NAME" }],
   // END_DEV_SANDBOX
+  // Optional private inference endpoint: a Workers VPC Service pointing at an HTTP inference
+  // server on your private network (e.g. a LAN box behind cloudflared). scripts/render-wrangler.mjs
+  // renders the service ID in when AF_LOCAL_INFERENCE_SERVICE_ID is set, and strips this block
+  // otherwise. Create the service once (see ONBOARDING.md), e.g.:
+  //   npx wrangler vpc service create local-inference --type http --tunnel-id <TUNNEL_ID> --ipv4 192.0.2.10 --http-port 8000
+  // BEGIN_LOCAL_INFERENCE
+  "vpc_services": [{ "binding": "LOCAL_INFERENCE", "service_id": "LOCAL_INFERENCE_SERVICE_ID", "remote": true }],
+  // END_LOCAL_INFERENCE
   // Keeps secrets set with `wrangler secret put` across deploys.
   "keep_vars": true,
   "vars": {
