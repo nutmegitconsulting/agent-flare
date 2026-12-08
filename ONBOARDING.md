@@ -54,6 +54,7 @@ Fork this repo, then in the dashboard: Workers & Pages → Create → Import a r
 | `AF_INSTANCE_TYPE` | default `standard-2` (1 vCPU, 6 GiB, 12 GB). A named type, or custom `vcpu,memory_mib,disk_mb` such as `0.5,4096,16000`. The image needs about 10.4 GB of disk, so `standard-1` (8 GB) is too small | No |
 | `AF_WORKER_NAME` | default `agent-flare` | No |
 | `AF_DEV_SANDBOX_WORKER` | `cf-dev-sandbox` | No — enables per-user dev sandboxes (route A). Requires the sidecar Worker deployed in the same account; unset strips the feature entirely. See below. |
+| `AF_LOCAL_INFERENCE_SERVICE_ID` | `123e4567-…` (UUID) | No — enables the optional private inference endpoint (Workers VPC Service). Unset strips the feature entirely. See below. |
 
 Every push to your production branch redeploys.
 
@@ -101,6 +102,35 @@ git clone <cf-dev-sandbox repo> && cd worker && npm install && npx wrangler depl
 ```
 
 Then set `AF_DEV_SANDBOX_WORKER=cf-dev-sandbox` as a build variable. Feature is per-Worker: tenants that don't set it are unaffected. One sidecar can serve several agent-flare Workers in the same account — sandbox keys derive from the verified Access `sub`, so the same person's dev sandbox follows them across tenants that bind the same sidecar; deploy a second sidecar (same code, another `--name`) if you want tenant-isolated sandboxes. Users pick it up with `hermes plugins enable cloudflare-sandbox` (baked in images built after the Dockerfile COPY, or install the plugin per user) and `hermes config set terminal.backend cloudflare_sandbox`. Sidecar container time bills separately from this Worker's `max_instances` cap.
+
+## Optional: a private inference endpoint (Workers VPC)
+
+If you run an OpenAI-compatible inference server on your own network (Ollama, vLLM, llama.cpp, LM Studio), you can give every user's Hermes a second endpoint with no public hostname and nothing extra to expose. Containers reach it through a Workers VPC Service bound to this Worker; the box needs no inbound firewall changes beyond what your existing `cloudflared` tunnel already has.
+
+One-time setup, on the machine running `cloudflared`:
+
+```bash
+# Point a VPC Service at the inference box. --http-port is the port the server listens on.
+npx wrangler vpc service create local-inference --type http \
+  --tunnel-id <TUNNEL_ID> --ipv4 192.0.2.10 --http-port 8000
+# prints a service ID (a UUID)
+```
+
+Then set `AF_LOCAL_INFERENCE_SERVICE_ID=<that UUID>` as a build variable (or write it into your `wrangler.jsonc` by hand — it's gitignored). Unset, the block is stripped from the render and nothing changes.
+
+Finally, each account's `config.yaml` (the account's page → edit, or your own seed) gets a provider entry pointing at the fixed internal hostname, never at a real address:
+
+```yaml
+providers:
+  local-inference:
+    base_url: http://local-inference.internal/v1
+    api_mode: chat_completions
+    default_model: <model-id>
+    models:
+      <model-id>: {}
+```
+
+(`custom_providers:` list form works too, if that's what the account already uses.) The endpoint needs no API key; if your server requires one, set any value as `api_key`. The internal hostname is fake: the container's outbound intercept routes `local-inference.internal` to the VPC Service, which carries the real host and port. The endpoint must speak OpenAI-compatible `/v1/chat/completions` — bare Ollama `/api` does not. SSE streaming through the VPC Service is expected to work but is not yet verified; test one streaming chat before relying on it.
 
 ## 5. Add a provider template
 

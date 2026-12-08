@@ -129,6 +129,10 @@ curl -X PUT https://agents.example.com/__af/admin/prefill/someone@example.com \
 
 It's used only while the user hasn't set that variable themselves.
 
+## Optional: a private inference endpoint
+
+Deployments that run their own OpenAI-compatible inference server (Ollama, vLLM, llama.cpp, LM Studio) can give every user's Hermes a second endpoint with no public hostname: a [Workers VPC Service](https://developers.cloudflare.com/workers-vpc/) aimed at the box through your existing `cloudflared` tunnel. Set `AF_LOCAL_INFERENCE_SERVICE_ID` at render time (or add the `vpc_services` block to your `wrangler.jsonc` by hand) and point a `config.yaml` provider at `http://local-inference.internal/v1`. Unset, nothing changes. Setup steps and the config snippet: [ONBOARDING.md](ONBOARDING.md#optional-a-private-inference-endpoint-workers-vpc).
+
 ## Admin screens
 
 `/__af/admin`, for people in `ADMIN_EMAILS`: users with status and backups, a user's effective config, roles, per-user overrides, keys, and an audit trail.
