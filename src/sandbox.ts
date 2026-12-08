@@ -29,6 +29,14 @@ import { fetchAccessGroups, loadAssignments, loadTiers, templateSecrets } from "
 import { DEV_SANDBOX_INTERNAL_HOST } from "./gateway";
 
 /**
+ * Fake hostname the container uses to reach the private inference endpoint. The
+ * outbound intercept registered in hydrate() routes it to the LOCAL_INFERENCE
+ * VPC Service binding, which carries the real host/port. Must stay in sync with
+ * the base_url docs tell users to put in config.yaml.
+ */
+const LOCAL_INFERENCE_INTERNAL_HOST = "local-inference.internal";
+
+/**
  * Hermes' default webapp port, inside the container only. Browsers reach it on 443 at Cloudflare; TLS
  * ends there, and nothing but this Worker can address the container. Not 3000: that's the SDK's control port.
  */
@@ -210,11 +218,11 @@ export class AgentSandbox extends Sandbox<Env> {
     // container stops, and hydrate reruns on cold start and DO restart, so
     // re-registering here covers both. Fail-soft: a failed registration only
     // means the plugin's URL won't resolve until the next hydrate.
+    const surface = this.ctx as unknown as {
+      container?: { interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void> };
+      exports?: Record<string, (options: { props: { sub: string } }) => Fetcher>;
+    };
     if (this.env.DEV_SANDBOX) {
-      const surface = this.ctx as unknown as {
-        container?: { interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void> };
-        exports?: Record<string, (options: { props: { sub: string } }) => Fetcher>;
-      };
       if (!surface.container?.interceptOutboundHttp) {
         console.warn(`[dev-sandbox:${identity.sub}] no container intercept surface on this ctx`);
       } else if (!surface.exports?.SandboxGateway) {
@@ -227,6 +235,20 @@ export class AgentSandbox extends Sandbox<Env> {
           );
         } catch (err) {
           console.warn(`[dev-sandbox:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    if (this.env.LOCAL_INFERENCE) {
+      // Private inference endpoint (e.g. a LAN box behind cloudflared) exposed as a Workers VPC
+      // Service. The binding carries the real host/port; the container only ever sees the fake
+      // hostname. Fail-soft like the dev-sandbox intercept: without it the provider errors, nothing else.
+      if (!surface.container?.interceptOutboundHttp) {
+        console.warn(`[local-inference:${identity.sub}] no container intercept surface on this ctx`);
+      } else {
+        try {
+          await surface.container.interceptOutboundHttp(LOCAL_INFERENCE_INTERNAL_HOST, this.env.LOCAL_INFERENCE);
+        } catch (err) {
+          console.warn(`[local-inference:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
