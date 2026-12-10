@@ -1,0 +1,97 @@
+name: Deploy prod
+
+# Manual production deploy workflow for upstream agent-flare.
+# Runs only in nutmegitconsulting/agent-flare against the production GitHub environment.
+# Existing Worker secrets (such as MASTER_KEY) are managed out-of-band and preserved via keep_vars.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    if: github.repository == 'nutmegitconsulting/agent-flare'
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+      - run: npm test
+
+      - name: Check required production secrets
+        shell: bash
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AF_WORKER_NAME: ${{ secrets.AF_WORKER_NAME }}
+          AF_HOSTNAME: ${{ secrets.AF_HOSTNAME }}
+          ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD_TAG: ${{ secrets.ACCESS_AUD_TAG }}
+          AF_KV_ID: ${{ secrets.AF_KV_ID }}
+          AF_R2_BUCKET: ${{ secrets.AF_R2_BUCKET }}
+          AF_ADMIN_EMAILS: ${{ secrets.AF_ADMIN_EMAILS }}
+          AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
+          AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
+          AF_DEV_SANDBOX_WORKER: ${{ secrets.AF_DEV_SANDBOX_WORKER }}
+        run: |
+          required=(
+            CLOUDFLARE_API_TOKEN
+            CLOUDFLARE_ACCOUNT_ID
+            AF_WORKER_NAME
+            AF_HOSTNAME
+            ACCESS_TEAM_DOMAIN
+            ACCESS_AUD_TAG
+            AF_KV_ID
+            AF_R2_BUCKET
+            AF_ADMIN_EMAILS
+            AF_INSTANCE_TYPE
+            AF_MAX_INSTANCES
+            AF_DEV_SANDBOX_WORKER
+          )
+          missing=()
+          for name in "${required[@]}"; do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ "${#missing[@]}" -gt 0 ]; then
+            echo "Missing required production secrets: ${missing[*]}" >&2
+            exit 1
+          fi
+
+      - name: Render wrangler config
+        run: node scripts/render-wrangler.mjs
+        env:
+          AF_WORKER_NAME: ${{ secrets.AF_WORKER_NAME }}
+          AF_HOSTNAME: ${{ secrets.AF_HOSTNAME }}
+          ACCESS_TEAM_DOMAIN: ${{ secrets.ACCESS_TEAM_DOMAIN }}
+          ACCESS_AUD_TAG: ${{ secrets.ACCESS_AUD_TAG }}
+          AF_KV_ID: ${{ secrets.AF_KV_ID }}
+          AF_R2_BUCKET: ${{ secrets.AF_R2_BUCKET }}
+          AF_ADMIN_EMAILS: ${{ secrets.AF_ADMIN_EMAILS }}
+          AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
+          AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
+          AF_DEV_SANDBOX_WORKER: ${{ secrets.AF_DEV_SANDBOX_WORKER }}
+          AF_FORGOTTEN_TAB_CAP_HOURS: ${{ secrets.AF_FORGOTTEN_TAB_CAP_HOURS }}
+          AF_SNAPSHOT_CRON: ${{ secrets.AF_SNAPSHOT_CRON }}
+          AF_TEMPLATE_SECRETS: ${{ secrets.AF_TEMPLATE_SECRETS }}
+          AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
+          AF_IMAGE: ${{ secrets.AF_IMAGE }}
+
+      - name: Deploy
+        run: npm run deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
