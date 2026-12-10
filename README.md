@@ -1,251 +1,80 @@
 # Agent Flare
 
-Runs a private [Hermes Agent](https://hermes-agent.nousresearch.com/) for each person on your team, on Cloudflare, in the browser. Nothing to install on a laptop.
+Runs a private [Hermes Agent](https://hermes-agent.nousresearch.com/) per team member on Cloudflare, in the browser—nothing to install locally.
 
 ```
-Browser ── HTTPS ──▶ Cloudflare Access ──▶ Worker ──▶ that user's Sandbox ──▶ Hermes webapp :9120
-                                             │               │
-                                             │               └─ squashfs snapshots ──▶ R2
-                                             └─ per-user secrets, encrypted ─────────▶ KV
+Browser ── HTTPS ──▶ Cloudflare Access ──▶ Worker ──▶ User Sandbox ──▶ Hermes :9120
+                                             │            │
+                                             │            └─ squashfs snapshots ──▶ R2
+                                             └─ encrypted per-user secrets ────────▶ KV
 ```
 
-- **One hostname, one container per person.** The Worker verifies the Access JWT and routes on the Access user ID. No request parameter can reach another user's container.
-- **HTTPS for the browser; Hermes on its default port inside.** Browsers use 443 at Cloudflare, where TLS ends. Hermes listens on 9120, plain HTTP, in the container. Containers have no public ingress, so the Worker's Access-verified path is the only way in. Keep `workers_dev` and `preview_urls` off so every request arrives through Access.
-- **One login.** A small Hermes auth provider trusts the identity the Worker verified, so users never see a second sign-in.
-- **Containers sleep when idle and wake on the next request.** A starting page shows while state comes back.
-- **State survives.** Snapshots go to R2 every 10 minutes while in use and on every stop. Restores are verified, and a bad backup never replaces a good one.
-- **Inference ready on first launch.** A template assigned by email, Access group or domain gives a user a working provider and model, with nothing to set up.
+- **Isolated per user:** Worker verifies the Access JWT and routes by Access `sub`; containers have no public ingress (`workers_dev` and `preview_urls` off).
+- **Single sign-in:** Hermes trusts the Worker-verified identity via an HKDF-derived secret.
+- **Persistent state, idle sleep:** Containers sleep when idle and restore verified R2 squashfs snapshots on wake.
+- **Zero-setup inference:** R2 templates seed providers/models on first launch; optional private inference via Workers VPC (`AF_LOCAL_INFERENCE_SERVICE_ID`).
 
-For people using it: [the user guide](docs/USER-GUIDE.md).
+User guide: [docs/USER-GUIDE.md](docs/USER-GUIDE.md) · Setup & deployment: [ONBOARDING.md](ONBOARDING.md)
 
-## How state works
+## Architecture & State
 
-Container disks are ephemeral, so a user's Hermes home (`/home/hermes/.hermes`) is rebuilt on every boot.
+Container disks are ephemeral; `/home/hermes/.hermes` is hydrated on every boot inside the user's Durable Object:
 
-**Boot.** Hermes waits behind a gate while the Worker hydrates the home:
+1. Restore newest R2 backup (`users/<sub>/backups-index.json` → `backups/<id>/data.sqsh`), verify file count, bytes, and SQLite `quick_check`, then swap into place. Corrupt backups fall back to older ones; if all fail, the container refuses to start so history isn't overwritten.
+2. Decrypt sealed user secret files from KV (AES-256-GCM derived from `MASTER_KEY`, ~12 MB/user cap).
+3. Apply first-launch template files/defaults, managed `env` (`$NAME` from `TEMPLATE_SECRETS`), and the account's R2 `config.yaml`, then start Hermes.
 
-1. Restore the newest backup into a scratch directory, verify it (file count, bytes, SQLite `quick_check` on Hermes' own databases), and swap it into place. Only proof of corruption falls back to an older backup. A transient failure retries the newest, because falling back would let a new snapshot outrank it for good.
-2. Decrypt the user's secret files from KV.
-3. Apply their template (first launch), managed config and environment, and select an inference provider.
-4. Open the gate. Hermes starts, and snapshots are allowed from this point on.
+- **Snapshots:** `container/af_state.py` uses SQLite's backup API, excludes logs/caches/credential files, and snapshots periodically and on stop. `config.yaml`, chats, memories, and `workspace/` live unencrypted in R2—treat the bucket as sensitive. **Back up `MASTER_KEY`:** losing or rotating it makes KV secrets unreadable.
+- **Idle sleep & wake:** Driven by the Hermes status chip (`SLEEP_AFTER`, default 30m), with 1–2h keep-awake leases and a `FORGOTTEN_TAB_CAP_HOURS` (default 12h) backstop. Only user navigation wakes a stopped container; stopping snapshots first.
 
-If backups exist and none can be restored, **the container doesn't start**. The user sees an error, and the backups stay as they are. Starting empty would soon snapshot an empty home over their history.
+## Templates & Providers
 
-**Snapshot.** `container/af_state.py` builds a staged copy first: SQLite through its backup API (consistent even while Hermes writes), without Hermes' logs and caches, without secrets. The SDK archives that copy. What counts as a secret is Hermes' own list of credential stores, at the home's root and inside each profile. Those files are encrypted into KV separately. **A backup can still hold plaintext credentials:** `config.yaml`, chat history, memories and `workspace/` go in as they are. Treat the bucket as sensitive. KV holds about 12 MB per user; past that the largest files, usually browser data, are left out and logged.
-
-Hydration, snapshots and pruning for a user run one at a time inside their Durable Object.
-
-**Sleep.** When a container idles past `SLEEP_AFTER`, it takes a final snapshot and stops. If the snapshot fails it stays up and retries, up to three idle cycles. The snapshot cron skips containers with no activity since their last snapshot, so it doesn't hold them awake. An open tab alone doesn't count as activity once the status chip is reporting; see "Keeping a container awake".
-
-R2 layout:
-
-```
-users/<sub>/backups-index.json   restore source of truth
-backups/<id>/data.sqsh           snapshot archive
-backups/<id>/meta.json           snapshot metadata
-active/<sub>                     marker: this user may have a running container
-config/assignments.json          who gets which template
-templates/<name>/...             templates
-```
-
-Retention (`src/prune.ts`) keeps recent snapshots densely and older ones sparsely, and never deletes the newest.
-
-## Secrets
-
-| Where | What |
-|---|---|
-| Worker Secrets | `MASTER_KEY`, `CLOUDFLARE_AI_API_TOKEN`, and secrets listed in the `TEMPLATE_SECRETS` var, which templates can reference as `$NAME`. Provider credentials reach a user's `.env` only, on each boot; they stay out of snapshots |
-| KV, encrypted | Each user's secret files; admin prefills. AES-256-GCM, key derived from `MASTER_KEY` and bound to the KV key |
-| Derived, never stored | Per-user sign-in secrets, via HKDF from `MASTER_KEY` |
-
-A Worker holds at most 128 secrets and vars (64 on the free plan), so per-user values can't live in Worker Secrets. This design has no such cap on users. **Back up `MASTER_KEY`**: losing or rotating it makes everything sealed in KV unreadable.
-
-## Config templates
-
-A template's main job is to pre-fill inference providers, so a user's first launch can already answer.
-
-```
-templates/<name>/template.json     what to apply
-templates/<name>/files/...         files copied into the Hermes home on first launch
-```
-
-`template.json`:
-
-| Key | Applies | Who wins |
-|---|---|---|
-| `providers` | Every boot, for keys and the selected model only. Nothing from here is written into config.yaml | The template, per provider name |
-| `files` | First time the user gets this template, if the file doesn't exist | The user, afterwards |
-| `config_defaults` | First launch, or when first assigned this template | The user, afterwards |
-| `config.yaml` (`templates/<name>/config.yaml`) | Seeds a new account once. Each account's own copy, in R2, is then the only one that counts; edit it on the account's page | The account |
-| `env` | Every boot; `"$NAME"` reads Worker secret `NAME` if `TEMPLATE_SECRETS` lists it. Removed from `.env` when dropped from the template | The template |
-
-Agent Flare's own `webapp` and `dashboard.trusted_proxies` keys always win, so a template can't change the port or public URL.
-
-### Providers
-
-Each entry in `providers`:
-
-| Field | |
-|---|---|
-| `name` | Lowercase letters, digits and dashes. Not a Hermes built-in such as `openrouter`, which would route to the built-in instead |
-| `mode` | `api_token`: credential is the Worker secret `CLOUDFLARE_AI_API_TOKEN`, shared by everyone, with requests tagged per user. `user_env`: credential comes from the user's `.env` |
-| `base_url` | An `https://` OpenAI-compatible endpoint. For AI Gateway: `https://gateway.ai.cloudflare.com/v1/<account>/<gateway>/compat` |
-| `key_env` | The `.env` variable holding the credential |
-| `gateway_id` | `api_token` only. Validated, but not sent: config.yaml comes from the role's document |
-| `model` | The model to select. Defaults to the first of `models` |
-| `models` | Model IDs, with `context_length` and `max_length` |
-| `api_mode`, `discover_models` | Optional; defaults `chat_completions`, `false` |
-| `extra_headers` | Optional. Validated, but not sent: put request headers in the role's config.yaml. A header carrying a credential must read it as `"Bearer ${VAR}"`, with `VAR` set through `env` |
-
-**Selection.** Hermes uses only the selected provider, so listing one isn't enough. On every boot, if the user has no model selected, the first provider whose `key_env` has a value is selected. A choice the user makes in Hermes is never replaced. A selection Agent Flare made moves on if its credential is withdrawn.
-
-**A missing secret** never stops a container. That provider is skipped, the next one with a credential is selected, and if none has one, Hermes opens on its own "connect a provider" setup. Nothing is selected that couldn't answer. `/__af/admin/users` shows each user's `config.inference` (`selected`, `missing`) and `config.warnings`, by variable name only. Once the secret is set, the provider is selected at that user's next boot.
-
-Three ways to supply a credential:
-
-| Credential | Provider | Set it with |
-|---|---|---|
-| Shared, Cloudflare | `mode: "api_token"` | `npx wrangler secret put CLOUDFLARE_AI_API_TOKEN` |
-| Shared, any other | `mode: "user_env"`, plus `"env": {"KEY_ENV": "$NAME"}` | `npx wrangler secret put NAME`, and add `NAME` to `TEMPLATE_SECRETS` |
-| Per user | `mode: "user_env"` | The admin prefill below, or the user in Hermes |
-
-See `templates/example/` and `templates/assignments.example.json`. Your real templates are gitignored, because this repo may be public. They hold no secrets, only references.
+Templates (`templates/<name>/template.json`, `config.yaml`, `files/`) live in R2 and are gitignored locally (`templates/example/` shows the format). Manage them with Node 22.18+:
 
 ```bash
-cp -r templates/example templates/mine                 # replace each YOUR_ value
-node scripts/templates.mjs check templates/mine        # validate, refuse placeholders and secrets, list secrets needed
-node scripts/templates.mjs push templates/mine         # upload
-node scripts/templates.mjs assign assignments.json     # who gets what
+node scripts/templates.mjs check|push templates/mine
+node scripts/templates.mjs assign assignments.json   # email → Access group → domain → default
 ```
 
-`check` needs Node 22.18 or later. Assignment order: exact email, then Access group, then email domain, then `default`.
+Providers supply credentials via `CLOUDFLARE_AI_API_TOKEN` (`mode: "api_token"`), a Worker secret listed in `TEMPLATE_SECRETS` (`mode: "user_env"` + `"$NAME"`), or per-user sealed `.env` / `PUT /__af/admin/prefill/:email`. Missing secrets skip that provider rather than blocking boot.
 
-To set a personal value before someone's first login, such as their own API key:
+## Admin UI (`/__af/admin`)
 
-```bash
-curl -X PUT https://agents.example.com/__af/admin/prefill/someone@example.com \
-  -H "cookie: CF_Authorization=$TOKEN" -d '{"OWN_PROVIDER_API_KEY": "..."}'
-```
+Server-rendered admin console for users listed in the `ADMIN_EMAILS` Worker var:
 
-It's used only while the user hasn't set that variable themselves.
+- **Users (`/__af/admin`):** container state, backup count, role, pending-boot status, and global awake-container cap.
+- **User detail (`/__af/admin/u/<sub>`):** container controls, `.sqsh` backup downloads, R2 `config.yaml` editor, sealed per-user `.env`, direct role, and **Apply now**.
+- **Roles (`/__af/admin/roles`):** R2 role templates, email pre-assignment, role seed `config.yaml`, and base `config.yaml` + shared `.env` (`/__af/admin/base-config`).
+- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions (never logs secrets).
+- **Theme (`/__af/admin/theme`):** per-browser cookie-backed dark theme selector.
 
-## Optional: a private inference endpoint
+## Security & Routes
 
-Deployments that run their own OpenAI-compatible inference server (Ollama, vLLM, llama.cpp, LM Studio) can give every user's Hermes a second endpoint with no public hostname: a [Workers VPC Service](https://developers.cloudflare.com/workers-vpc/) aimed at the box through your existing `cloudflared` tunnel. Set `AF_LOCAL_INFERENCE_SERVICE_ID` at render time (or add the `vpc_services` block to your `wrangler.jsonc` by hand) and point a `config.yaml` provider at `http://local-inference.internal/v1`. Unset, nothing changes. Setup steps and the config snippet: [ONBOARDING.md](ONBOARDING.md#optional-a-private-inference-endpoint-workers-vpc).
-
-## Admin screens
-
-`/__af/admin`, for people in `ADMIN_EMAILS`: users with status and backups, a user's effective config, roles, per-user overrides, keys, and an audit trail.
-
-A role is a template, so the screens and `scripts/templates.mjs` work on the same thing. Precedence: per-user override, then assigned role, then group, domain and default assignments. Roles set which models appear in the picker, the default, and the provider settings. They make choosing easy and aren't access limits: a provider key is in each user's `.env`, so their agent can use whatever it allows.
-
-An admin can also see and control a user's container from their page, and download a backup: streamed from R2 and recorded in the audit trail. A download holds that person's chats and files, and any passwords or keys in them. There's an optional limit on containers awake at once, 0 for none, checked only when starting one.
-
-Keys are write-only, and sealed in KV. Screens show only whether one is set and when it changed. Order: user, then role, then the Worker secret the provider names.
-
-Every change applies at the user's next boot, and the Users screen shows who's waiting. A user's page can apply it now: that snapshots and then restarts, and if the snapshot fails, nothing changes. A role's default model follows a role change only if the user hasn't picked their own. `config_defaults` applies once and is then the user's. Each account's config.yaml is kept in R2 and written into its container on every start. Admin edits there restart a running container; Hermes' own changes (such as `/model`) are copied back to R2 at each snapshot.
-
-The picker shows a model's cost at the start of its name: `..$` low, `.$$` medium, `$$$` high, `*$$$` far above the rest. It's ordinary Hermes config: a model alias maps the shown name to the real ID. The list is `config/model-tiers.json`, shared by every role; edit it with `scripts/templates.mjs tiers` (`low`, `medium`, `high`, `premium`) or by typing the mark before the model in a role's model list. A model with no entry shows no mark.
-
-A picker name reads like `$$$ Claude Haiku 4.5 (200k)` or `.$$ CF Qwen 3.8 27b (262k)`: mark, `CF` for a Workers AI model, display name, context length. The display name is the optional `name` on the model in the template, or the third item after the ID on a role form line; without one it comes from the ID, with spaces for hyphens. Only the real ID goes to the API. The gaps in a name are U+2800, a blank that isn't whitespace, because the webapp refuses a pick containing a real space once a chat is running. The model in use shows under its real name.
-
-Marks use a blended price per million tokens, (3 x input + output) / 4: low under $0.50, medium up to $1.50, high up to $3, premium above $3. Workers AI models use Cloudflare's prices, and Claude models use Anthropic's API prices. Haiku 5.5 uses its price for prompts over 100,000 tokens, because agent sessions can reach that.
-
-New homes start in dark mode, through Hermes's own preferences file. A user can change it, and a choice they've made is never replaced.
-
-## Keeping a container awake
-
-A chip in Hermes's status bar shows the container's state. It's an ordinary Hermes desktop plugin (`container/desktop-plugins/agent-flare/plugin.js`), copied into the home at boot; if it fails, there's no chip and the fallback below applies. It shows a dot and the minutes until the next stop, such as `● 12m`: green while you're active or on a lease, orange when idle, and red for `● Stopped, tap to restart`. A tap offers Keep awake 1 hour, Keep awake 2 hours, and Stop.
-
-- **Idle is 100% chip led.** The chip reports a tap, a keystroke, a page load, and an agent mid-turn (Hermes's `busyBySession`), at most once a minute. Nothing else counts: not requests, polling, sockets or webapp writes. A container gets 30 minutes (`SLEEP_AFTER`) when it starts, so a chip that never reports means a stop 30 minutes later. The time is kept in Durable Object storage, because the object can restart while its container keeps running. The SDK's alarm loop checks it, up to 3 minutes late.
-- **If the page closes while an agent works,** reports stop, and the container stops about 30 minutes later, ending the turn. Keep awake holds it up without a page.
-- **The lease lives in the Durable Object.** Only a tap renews it, 1 or 2 hours from that tap and no other value. At its end, within 5 minutes, the snapshot cron saves and stops the container, even with a tab open. The chip warns for the last 10 minutes.
-- **12-hour backstop.** A container stops `FORGOTTEN_TAB_CAP_HOURS` (default 12) after the last real tap or keystroke, even with an agent still busy.
-- **Only a person starts a container.** An open tab's API calls and socket retries get a 503 and can't wake it; left alone, they did within seconds. Reloading the page does, which is what a tap on `Stopped, tap to restart` does. After a lease or cap ends, or a tap on Stop, loading the page offers a Wake button first.
-- **Stop** takes a snapshot first. If that fails, the container stays up.
-
-A running agent turn ends when the container stops.
-
-## Cross-site writes: a required WAF rule
-
-The Worker doesn't check where a write came from. **Add this custom WAF rule on your hostname before deploying, action Block:**
+**Required WAF rule** (action **Block** on your hostname before deploying—prevents cross-site writes to `/__af/*`):
 
 ```
 (starts_with(http.request.uri.path, "/__af/") and not http.request.method in {"GET" "HEAD"} and any(http.request.headers["sec-fetch-site"][*] in {"cross-site" "same-site"}))
 ```
 
-Without it, another site can make a logged-in user's browser send writes to `/__af/*`, such as Stop or an admin change. It relies on the browser's `Sec-Fetch-Site` header.
+All routes require Access; unlisted paths proxy to the caller's Hermes webapp:
 
-## Routes
-
-Everything is behind Access. Anything not listed goes to the caller's Hermes webapp.
-
-| Route | Does |
+| Route | Purpose |
 |---|---|
-| `GET /__af/status` | Wakes the caller's container; reports its state |
-| `POST /__af/snapshot` | Snapshots the caller's container |
-| `POST /__af/stop` | Final snapshot, then stop |
-| `GET /__af/lease` | The chip's read: state and when it stops. Can't wake a container |
-| `POST /__af/lease` | `{"hours": 1 or 2}`: keep awake |
-| `POST /__af/lease/stop` | Snapshot, then stop until woken |
-| `POST /__af/activity` | The chip reporting a tap or keystroke |
-| `POST /__af/wake` | Allow it to start again |
-| `/__af/admin` | Admins: the screens above |
-| `GET /__af/admin/users` | Admins: all users, their backups, and their selected inference provider |
-| `POST /__af/admin/users/:sub/{stop,snapshot,prune}` | Admins: act on a user |
-| `PUT /__af/admin/prefill/:email` | Admins: pre-set a user's `.env` values |
+| `GET /__af/status`, `POST /__af/{snapshot,stop,wake}` | Container state, snapshot, stop, wake |
+| `GET/POST /__af/lease`, `POST /__af/lease/stop`, `POST /__af/activity` | Status chip lease & activity reporting |
+| `/__af/admin`, `GET /__af/admin/users` | Admin UI & JSON user/backup status |
+| `POST /__af/admin/users/:sub/{stop,snapshot,prune}`, `PUT /__af/admin/prefill/:email` | Admin user actions & `.env` prefill |
 
-Admins are listed in the `ADMIN_EMAILS` var.
+## Deploying, Testing & Debugging
 
-## Deploying
+- **Deploy:** See [ONBOARDING.md](ONBOARDING.md) for GitHub Actions (`.github/workflows/deploy-prod.yml`), Workers Builds, and local CLI deploys via `scripts/render-wrangler.mjs`.
+- **Tests:** `npm test` (Worker unit), `tests/container/run.sh` (container smoke—rerun when bumping `HERMES_COMMIT` in `Dockerfile`), `node tests/e2e/run.mjs` (local end-to-end).
+- **Limits:** Sleeping containers pause Hermes scheduled jobs/gateways; only `/home/hermes/.hermes` persists across restarts (set `terminal.home_mode: profile` for OS dotfiles).
 
-See [ONBOARDING.md](ONBOARDING.md).
+### Debugging a container
 
-## Debugging a container
-
-SSH is off: the config sets `ssh.enabled` to `false`, and the image has no SSH server. Use `npx wrangler tail` and the admin user page first.
-
-To open a shell, follow Cloudflare's [SSH guide](https://developers.cloudflare.com/containers/guides/ssh/), with the settings in the [Wrangler SSH reference](https://developers.cloudflare.com/workers/wrangler/configuration/#ssh):
-
-1. In your Wrangler config, set `containers[0].ssh.enabled` to `true` and add your key. Only `ssh-ed25519` keys work:
-   ```jsonc
-   "ssh": { "enabled": true },
-   "authorized_keys": [{ "name": "you", "public_key": "ssh-ed25519 AAAA..." }]
-   ```
-2. Deploy, and make sure the container is running. SSH won't start a stopped one, and a session won't keep one awake.
-3. Find the instance with `npx wrangler containers instances`, then connect with `npx wrangler containers ssh <INSTANCE_ID>`.
-
-The guide doesn't say whether an image needs its own SSH server. If the connection fails, try adding `openssh-server` to the `Dockerfile` and starting `sshd` in `start-hermes.sh`.
-
-Containers run as root, so a shell can read that user's `.env`, chats and credentials. Keep `"enabled": false` in the config when you're done: Cloudflare's docs and Wrangler's schema disagree on the default, so don't just delete the line.
-
-## Testing
-
-```bash
-npm test                      # Worker unit tests
-tests/container/run.sh        # clean image, real webapp behind a simulated proxy, a chat turn to a stub provider, state round trip
-node tests/e2e/run.mjs        # wrangler dev: Worker, Durable Object, container, local R2 and KV
-```
-
-The end-to-end test simulates Access with a locally generated signing key. It covers every route refusing absent, forged, wrong-audience, wrong-issuer and expired tokens, isolation between users, the starting page, WebSockets, templates, provider selection with and without its secret, restore after stop, fallback from corrupt backups, failing closed when every backup is bad, and idle sleep. It can't cover real Access login, production R2 or production container timing.
-
-The Hermes version is pinned in the `Dockerfile` (`HERMES_COMMIT`), because the sign-in provider uses Hermes internals. Rerun `tests/container/run.sh` when bumping it.
-
-## Limits
-
-- A container sleeping means Hermes' own scheduled jobs and messaging gateways don't run. Raise `SLEEP_AFTER` for those, at higher cost.
-- If the status chip isn't running, a forgotten open tab keeps a container up until the cap.
-- Only the Hermes home survives a restart. Agents default to working in `<home>/workspace` for that reason. Files elsewhere in the container, such as `~/.gitconfig` for the OS user, are lost; `terminal.home_mode: profile` in `config.yaml` keeps those under the home too.
+SSH is disabled (`ssh.enabled: false`). Use `npx wrangler tail` and `/__af/admin` first. If you need a shell, temporarily set `ssh.enabled: true` with an `ssh-ed25519` key in `authorized_keys`, deploy, run `npx wrangler containers instances` and `npx wrangler containers ssh <INSTANCE_ID>` (containers run as root), then set `ssh.enabled: false` again.
 
 ## License
 
-This project is licensed under the MIT License.
-
-Portions of this project are derived from [**hermes-flare**](https://github.com/carimura/hermes-flare) by Carter Morgan, which is licensed under the Apache License, Version 2.0. Specifically:
-
-- The R2-backed squashfs state persistence pattern (`createBackup` / `restoreBackup`)
-- The separation of install path (`/opt/hermes-install`) from mutable state (`/home/hermes`)
-
-The Apache License, Version 2.0 applies to those derived portions. A copy of the Apache 2.0 license is included in this repository for compliance. All original work in this project is licensed under MIT.
-
-We gratefully acknowledge the hermes-flare project for demonstrating Cloudflare Sandbox persistence patterns that inform this implementation.
+MIT License. Portions derived from [**hermes-flare**](https://github.com/carimura/hermes-flare) by Carter Morgan (Apache License 2.0): the R2 squashfs backup/restore pattern and `/opt/hermes-install` vs. `/home/hermes` separation. See repository license files.

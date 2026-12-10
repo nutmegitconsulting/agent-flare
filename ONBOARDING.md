@@ -1,179 +1,121 @@
 # Deploying Agent Flare
 
-You need a Cloudflare account on the Workers paid plan (Containers require it), a domain on Cloudflare, and Cloudflare Access (Zero Trust).
+Requires a Cloudflare Workers Paid plan (for Containers), a Cloudflare-managed domain, and Cloudflare Access (Zero Trust).
 
-## 1. Create the Access application
+## 1. Access, Storage & Secrets
 
-Zero Trust → Access → Applications → Add an application → Self-hosted.
+1. **Cloudflare Access:** Zero Trust → Access → Applications → Add (Self-hosted) for your hostname (e.g. `agents.example.com`) with an Allow policy. Copy the **AUD tag** and **team domain** (`<team>.cloudflareaccess.com`). Do not create a DNS record—the Worker custom domain creates it.
+2. **Storage:**
+   ```bash
+   npm ci
+   npx wrangler r2 bucket create agent-flare-state
+   npx wrangler kv namespace create agent-flare-credentials   # note <KV_ID>
+   ```
+3. **Worker secrets** (pass `--name <worker>` before first deploy):
+   ```bash
+   openssl rand -base64 48 | npx wrangler secret put MASTER_KEY   # back up safely; losing it bricks KV secrets
+   npx wrangler secret put CLOUDFLARE_AI_API_TOKEN                # optional; for api_token providers
+   ```
+4. **Required WAF rule** (Security → WAF → Custom rules, action **Block**, before first deploy):
+   ```
+   (starts_with(http.request.uri.path, "/__af/") and not http.request.method in {"GET" "HEAD"} and any(http.request.headers["sec-fetch-site"][*] in {"cross-site" "same-site"}))
+   ```
 
-- **Domain:** the hostname you'll use, such as `agents.example.com`.
-- **Policy:** who may use it, such as Allow, emails ending in your domain.
-- Copy the **Application Audience (AUD) tag**.
-- Note your **team domain**, `<team>.cloudflareaccess.com`.
+## 2. Deploy
 
-Don't create the DNS record. The Worker's custom domain does that.
+### GitHub Actions (`.github/workflows/deploy-prod.yml`)
 
-## 2. Create storage
+Manual `workflow_dispatch` deploy serialized via `concurrency: deploy-production` with a `github.repository` guard (update if forking).
 
-```bash
-npm ci
-npx wrangler r2 bucket create agent-flare-state
-npx wrangler kv namespace create agent-flare-credentials   # note the id
-```
+- **Environment protection:** Create a `production` GitHub Environment with **Required reviewers** and **Deployment branches** restricted to `main`.
+- **Environment Secrets** (store all config in Secrets, never plain-text Variables on a public repo):
+  - **Required:** `CF_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID`, `AF_WORKER_NAME`, `AF_HOSTNAME`, `ACCESS_TEAM_DOMAIN`, `ACCESS_AUD_TAG`, `AF_KV_ID`, `AF_R2_BUCKET`, `AF_ADMIN_EMAILS`, `AF_INSTANCE_TYPE`, `AF_MAX_INSTANCES`, `AF_DEV_SANDBOX_WORKER` (remove from workflow check if unused).
+  - **Optional:** `AF_FORGOTTEN_TAB_CAP_HOURS`, `AF_SNAPSHOT_CRON`, `AF_TEMPLATE_SECRETS`, `AF_LOCAL_INFERENCE_SERVICE_ID`, `AF_IMAGE`.
+- **`MASTER_KEY`:** Never put `MASTER_KEY` in CI—set it once out-of-band with `wrangler secret put MASTER_KEY` (`keep_vars: true` preserves secrets; overwriting breaks KV decryption).
+- **`CF_API_TOKEN` permissions:** `Workers Scripts: Edit`, `Containers / Container Registry`, `Custom Domains`, plus `Workers VPC: Bind` (if using `AF_LOCAL_INFERENCE_SERVICE_ID`); do not attach a single-IP allowlist on GitHub-hosted runners.
+- **Rollout note:** `rollout_active_grace_period: 0` replaces awake containers immediately—deploy in quiet windows or snapshot/stop active users in `/__af/admin` first.
 
-## 3. Set secrets
+### `scripts/render-wrangler.mjs` variables
 
-```bash
-openssl rand -base64 48 | npx wrangler secret put MASTER_KEY
-npx wrangler secret put CLOUDFLARE_AI_API_TOKEN            # for api_token providers; a token that can use your AI Gateway
-```
-
-Store `MASTER_KEY` somewhere safe too. Without it, everything encrypted in KV is lost.
-
-`wrangler secret put` needs the Worker's name, so run it after the first deploy if it complains, or pass `--name agent-flare`.
-
-## 4. Deploy
-
-### From GitHub (Workers Builds)
-
-Fork this repo, then in the dashboard: Workers & Pages → Create → Import a repository.
-
-- **Build command:** `node scripts/render-wrangler.mjs`
-- **Deploy command:** `npx wrangler deploy`
-- **Build variables:** the ones below
-
-| Variable | Example | Required |
+| Variable | Default / Example | Required |
 |---|---|---|
 | `AF_HOSTNAME` | `agents.example.com` | Yes |
-| `ACCESS_TEAM_DOMAIN` | `myteam.cloudflareaccess.com` | Yes |
-| `ACCESS_AUD_TAG` | from step 1 | Yes |
-| `AF_KV_ID` | from step 2 | Yes |
-| `AF_ADMIN_EMAILS` | `you@example.com` | No |
-| `AF_R2_BUCKET` | default `agent-flare-state` | No |
-| `AF_MAX_INSTANCES` | default `10`: at most this many users awake at once | No |
-| `AF_INSTANCE_TYPE` | default `standard-2` (1 vCPU, 6 GiB, 12 GB). A named type, or custom `vcpu,memory_mib,disk_mb` such as `0.5,4096,16000`. The image needs about 10.4 GB of disk, so `standard-1` (8 GB) is too small | No |
-| `AF_WORKER_NAME` | default `agent-flare` | No |
-| `AF_DEV_SANDBOX_WORKER` | `cf-dev-sandbox` | No — enables per-user dev sandboxes (route A). Requires the sidecar Worker deployed in the same account; unset strips the feature entirely. See below. |
-| `AF_LOCAL_INFERENCE_SERVICE_ID` | `123e4567-…` (UUID) | No — enables the optional private inference endpoint (Workers VPC Service). Unset strips the feature entirely. See below. |
+| `ACCESS_TEAM_DOMAIN` | `your-team.cloudflareaccess.com` | Yes |
+| `ACCESS_AUD_TAG` | Access AUD tag | Yes |
+| `AF_KV_ID` | `<KV_ID>` | Yes |
+| `AF_WORKER_NAME` | `agent-flare` | No |
+| `AF_R2_BUCKET` | `agent-flare-state` | No |
+| `AF_ADMIN_EMAILS` | `admin@example.com` (comma-separated) | No |
+| `AF_INSTANCE_TYPE` | `standard-2` or `vcpu,mem_mib,disk_mb` (`0.5,4096,16000`; needs >10.4 GB disk, `standard-1` is too small) | No |
+| `AF_MAX_INSTANCES` | `10` | No |
+| `AF_FORGOTTEN_TAB_CAP_HOURS` | `12` (stop cap hours after last tap/keystroke) | No |
+| `AF_SNAPSHOT_CRON` | `*/5 * * * *` | No |
+| `AF_TEMPLATE_SECRETS` | Empty (comma-separated Worker secret names exposed as `$NAME`) | No |
+| `AF_IMAGE` | `./Dockerfile` (or pushed registry image) | No |
+| `AF_DEV_SANDBOX_WORKER` | Sidecar Worker name (e.g. `cf-dev-sandbox`); unset strips binding | No |
+| `AF_LOCAL_INFERENCE_SERVICE_ID` | `<VPC_SERVICE_UUID>`; unset strips binding | No |
+| `AF_WRANGLER_OUT` | `wrangler.jsonc` | No |
 
-Every push to your production branch redeploys.
+### Manual / local CLI & Workers Builds
 
-### From your machine
+- **Local CLI** (requires Docker):
+  ```bash
+  export AF_HOSTNAME=agents.example.com ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com \
+         ACCESS_AUD_TAG=... AF_KV_ID=<KV_ID> AF_ADMIN_EMAILS=admin@example.com
+  node scripts/render-wrangler.mjs && npx wrangler deploy
+  ```
+- **Workers Builds:** Import repo, set Build `node scripts/render-wrangler.mjs`, Deploy `npx wrangler deploy`, and configure the variables above.
+- **Behind TLS inspection:** Build with `AF_NO_CACHE=1 AF_BUILD_CA=<ca.crt> AF_FORBIDDEN_CA=<proxy-ca.crt> scripts/build-image.sh "$TAG"`, push with `npx wrangler containers push "$TAG"`, then render with `AF_IMAGE=<registry-image> AF_WRANGLER_OUT=wrangler.prod.jsonc node scripts/render-wrangler.mjs`, verify with `node scripts/check-deploy.mjs wrangler.prod.jsonc`, and `npx wrangler deploy --config wrangler.prod.jsonc`.
 
-Needs Docker running.
+## 3. Optional Bindings
 
-```bash
-export AF_HOSTNAME=agents.example.com ACCESS_TEAM_DOMAIN=myteam.cloudflareaccess.com \
-       ACCESS_AUD_TAG=... AF_KV_ID=... AF_ADMIN_EMAILS=you@example.com
-node scripts/render-wrangler.mjs
-npx wrangler deploy
-```
+### Per-user dev sandboxes (`AF_DEV_SANDBOX_WORKER`)
 
-### Required: block cross-site writes at the WAF
+Deploy the `cf-dev-sandbox` sidecar Worker once in the same Cloudflare account, then set `AF_DEV_SANDBOX_WORKER=cf-dev-sandbox` (deploy a separate sidecar `--name` if you need tenant-isolated sandboxes). Users enable it with `hermes plugins enable cloudflare-sandbox` and `hermes config set terminal.backend cloudflare_sandbox`.
 
-The Worker doesn't check where a write came from. **Before your first deploy,** add a custom WAF rule on your hostname (Security > WAF > Custom rules), action Block:
+### Private inference endpoint (`LOCAL_INFERENCE` / Workers VPC)
 
-```
-(starts_with(http.request.uri.path, "/__af/") and not http.request.method in {"GET" "HEAD"} and any(http.request.headers["sec-fetch-site"][*] in {"cross-site" "same-site"}))
-```
-
-### From a machine behind TLS inspection
-
-`wrangler deploy` can't pass a build secret, and an image must never inherit a proxy's CA. Build by hand, and deploy the pushed image:
-
-```bash
-TAG=agent-flare:$(git rev-parse --short HEAD)
-AF_NO_CACHE=1 AF_BUILD_CA=/path/to/ca-bundle.crt AF_FORBIDDEN_CA=/path/to/proxy-ca.crt scripts/build-image.sh "$TAG"   # stops if the guard fails
-npx wrangler containers push "$TAG"                                                                                    # prints the registry image
-AF_IMAGE=<that registry image> AF_WRANGLER_OUT=wrangler.prod.jsonc node scripts/render-wrangler.mjs
-node scripts/check-deploy.mjs wrangler.prod.jsonc
-npx wrangler deploy --config wrangler.prod.jsonc
-```
-
-The `Dockerfile` pins its base by digest, so a local image with the same tag can't become the base without an explicit `AF_BASE_IMAGE`. `scripts/check-image.sh` refuses an image with the CA or its settings in its env, history or files.
-
-## Optional: per-user dev sandboxes (route A)
-
-Each user's terminal/`execute_code`/file tools run in their own Cloudflare Sandbox container instead of the agent container, reached through an internal gateway (no public hostname). Setup:
+Expose an internal OpenAI-compatible `/v1/chat/completions` server (Ollama, vLLM, llama.cpp, LM Studio) over your existing `cloudflared` tunnel with no public hostname:
 
 ```bash
-# Sidecar — once per account, same account as this Worker (no secret needed):
-git clone <cf-dev-sandbox repo> && cd worker && npm install && npx wrangler deploy
-```
-
-Then set `AF_DEV_SANDBOX_WORKER=cf-dev-sandbox` as a build variable. Feature is per-Worker: tenants that don't set it are unaffected. One sidecar can serve several agent-flare Workers in the same account — sandbox keys derive from the verified Access `sub`, so the same person's dev sandbox follows them across tenants that bind the same sidecar; deploy a second sidecar (same code, another `--name`) if you want tenant-isolated sandboxes. Users pick it up with `hermes plugins enable cloudflare-sandbox` (baked in images built after the Dockerfile COPY, or install the plugin per user) and `hermes config set terminal.backend cloudflare_sandbox`. Sidecar container time bills separately from this Worker's `max_instances` cap.
-
-## Optional: a private inference endpoint (Workers VPC)
-
-If you run an OpenAI-compatible inference server on your own network (Ollama, vLLM, llama.cpp, LM Studio), you can give every user's Hermes a second endpoint with no public hostname and nothing extra to expose. Containers reach it through a Workers VPC Service bound to this Worker; the box needs no inbound firewall changes beyond what your existing `cloudflared` tunnel already has.
-
-One-time setup, on the machine running `cloudflared`:
-
-```bash
-# Point a VPC Service at the inference box. --http-port is the port the server listens on.
 npx wrangler vpc service create local-inference --type http \
-  --tunnel-id <TUNNEL_ID> --ipv4 192.0.2.10 --http-port 8000
-# prints a service ID (a UUID)
+  --tunnel-id <TUNNEL_ID> --ipv4 192.0.2.10 --http-port 8000   # returns <VPC_SERVICE_UUID>
 ```
 
-Then set `AF_LOCAL_INFERENCE_SERVICE_ID=<that UUID>` as a build variable (or write it into your `wrangler.jsonc` by hand — it's gitignored). Unset, the block is stripped from the render and nothing changes.
+Set `AF_LOCAL_INFERENCE_SERVICE_ID=<VPC_SERVICE_UUID>`, and add a provider in `config.yaml` pointing at `http://local-inference.internal/v1` (`api_mode: chat_completions`, `default_model: <model-id>`, `models: {<model-id>: {}}`). Unset strips the VPC binding.
 
-Finally, each account's `config.yaml` (the account's page → edit, or your own seed) gets a provider entry pointing at the fixed internal hostname, never at a real address:
-
-```yaml
-providers:
-  local-inference:
-    base_url: http://local-inference.internal/v1
-    api_mode: chat_completions
-    default_model: <model-id>
-    models:
-      <model-id>: {}
-```
-
-(`custom_providers:` list form works too, if that's what the account already uses.) The endpoint needs no API key; if your server requires one, set any value as `api_key`. The internal hostname is fake: the container's outbound intercept routes `local-inference.internal` to the VPC Service, which carries the real host and port. The endpoint must speak OpenAI-compatible `/v1/chat/completions` — bare Ollama `/api` does not. SSE streaming through the VPC Service is expected to work but is not yet verified; test one streaming chat before relying on it.
-
-## 5. Add a provider template
-
-Without one, users open Hermes with no inference provider.
+## 4. Templates & Smoke Check
 
 ```bash
-cp -r templates/example templates/mine        # replace each YOUR_ value; templates/* is gitignored
-node scripts/templates.mjs check templates/mine   # lists the Worker secrets it needs
-node scripts/templates.mjs push templates/mine
-cp templates/assignments.example.json assignments.json   # edit it
-node scripts/templates.mjs assign assignments.json
+cp -r templates/example templates/mine && cp templates/assignments.example.json assignments.json
+# edit placeholders, then validate & upload (Node 22.18+):
+node scripts/templates.mjs check templates/mine
+node scripts/templates.mjs push templates/mine && node scripts/templates.mjs assign assignments.json
 ```
 
-To fill in the example you need your account ID, gateway ID, and the model IDs your gateway serves. Delete the `own-key` provider if you don't want a per-user option. See [Providers](README.md#providers).
+Verify unauthenticated access returns `302`: `curl -s -o /dev/null -w '%{http_code}\n' https://agents.example.com/`. Log in, make a change, run `fetch('/__af/stop', {method:'POST'})` in the browser console, reload, and confirm state restores. Monitor via `/__af/admin` and `npx wrangler tail`.
 
-## 6. Open it
+## 5. Admin Console (`/__af/admin`)
 
-Go to `https://agents.example.com`. Log in through Access, watch the starting page, and you're in Hermes with the template's model selected. Send a message.
+Accessible to `ADMIN_EMAILS` (Worker var; cannot be edited from the UI):
 
-## Check it worked
+- **Users (`/__af/admin`):** all users with container status, backup count, role, pending-boot indicator, and global **Containers awake at once** cap (`0` = unlimited).
+- **User detail (`/__af/admin/u/<sub>`):** container controls (**Keep awake** 1–2h, **Stop, saving first**), `.sqsh` backup downloads, R2 `config.yaml` editor (inline secrets refused; saving restarts running containers), sealed per-user `.env`, direct role, and **Apply now**.
+- **Roles & Base config (`/__af/admin/roles`, `/__af/admin/base-config`):** manage R2 role templates, pre-assign users by email, and edit role seed or base `config.yaml` and shared `.env`.
+- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions (never logs secrets).
+- **Theme (`/__af/admin/theme`):** per-browser cookie-backed dark theme selector (`Ember`, `Lantern`, or custom `#rrggbb`).
 
-```bash
-# Should be refused without Access:
-curl -s -o /dev/null -w '%{http_code}\n' https://agents.example.com/     # 302 to Access
-
-# In the webapp: change something, then in the browser console:
-#   fetch('/__af/stop', {method:'POST'})
-# Reload. The starting page shows, and your change is still there.
-```
-
-Check `/__af/admin/users` for backup counts, and `npx wrangler tail` for logs.
-
-## Troubleshooting
+## 6. Troubleshooting
 
 | Symptom | Likely cause |
 |---|---|
-| `Invalid Access token` | `ACCESS_AUD_TAG` or `ACCESS_TEAM_DOMAIN` doesn't match the Access application |
-| "Your agent couldn't start" with "none could be restored" | Backups exist and all failed verification. They're untouched; check `wrangler tail`. To start the user fresh, delete `users/<sub>/backups-index.json` from R2 |
-| "MASTER_KEY must be set" | Set the Worker secret (step 3) |
-| Starting page never finishes | `wrangler tail`; also check `max_instances`. A user past the limit can't get a container |
-| Sent to `/login` instead of straight in | The webapp credential changed. Click Sign in with Cloudflare Access once |
-| User's settings reverted | The account's config.yaml in R2 is the one that counts: check its page. `env` reapplies on every boot |
-| Hermes asks to connect a provider | No provider has a credential. `/__af/admin/users` shows `config.inference.missing` and `config.warnings`. Set the secret and the user's next boot selects it |
-| Messages fail with 401 or 403 | The credential was refused: check the Worker secret can use that gateway |
+| `Invalid Access token` | `ACCESS_AUD_TAG` or `ACCESS_TEAM_DOMAIN` mismatch |
+| "none could be restored" | All backups failed verification (untouched; check `wrangler tail`, or delete `users/<sub>/backups-index.json` in R2 to reset) |
+| `MASTER_KEY must be set` | Set Worker secret (step 1) |
+| Starting page hangs | Check `wrangler tail` and `max_instances` |
+| Redirected to `/login` | Webapp credential changed; click Sign in with Cloudflare Access once |
+| Settings reverted | Account's R2 `config.yaml` is authoritative; template `env` reapplies every boot |
+| Hermes asks for a provider | No provider has a credential; check `config.inference` in `/__af/admin/users` |
+| 401 / 403 on chat | Gateway rejected the Worker secret |
 
-SSH into containers is off. To turn it on for debugging, see [Debugging a container](README.md#debugging-a-container).
+Container SSH is off by default; see [Debugging a container](README.md#debugging-a-container).
