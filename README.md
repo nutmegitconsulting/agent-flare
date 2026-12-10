@@ -93,7 +93,7 @@ Each entry in `providers`:
 | `key_env` | The `.env` variable holding the credential |
 | `gateway_id` | `api_token` only. Validated, but not sent: config.yaml comes from the role's document |
 | `model` | The model to select. Defaults to the first of `models` |
-| `models` | Model IDs, with `context_length` and `max_length` |
+| `models` | Model IDs (optional `context_length` and `max_length`). Validated and used for first-boot default selection fallback, not written to `config.yaml` |
 | `api_mode`, `discover_models` | Optional; defaults `chat_completions`, `false` |
 | `extra_headers` | Optional. Validated, but not sent: put request headers in the role's config.yaml. A header carrying a credential must read it as `"Bearer ${VAR}"`, with `VAR` set through `env` |
 
@@ -135,21 +135,20 @@ Deployments that run their own OpenAI-compatible inference server (Ollama, vLLM,
 
 ## Admin screens
 
-`/__af/admin`, for people in `ADMIN_EMAILS`: users with status and backups, a user's effective config, roles, per-user overrides, keys, and an audit trail.
+`/__af/admin` is a server-rendered admin UI for people in `ADMIN_EMAILS` (which is a Worker variable and cannot be changed from the UI). Its navigation bar covers **Users**, **Roles**, **Audit**, and **Theme**:
 
-A role is a template, so the screens and `scripts/templates.mjs` work on the same thing. Precedence: per-user override, then assigned role, then group, domain and default assignments. Roles set which models appear in the picker, the default, and the provider settings. They make choosing easy and aren't access limits: a provider key is in each user's `.env`, so their agent can use whatever it allows.
+- **Users (`/__af/admin`):** every user who has logged in or has backups, showing container status, backup count, role, selected provider, and whether changes are waiting for next boot, plus an optional **Containers awake at once** limit (`0` for no limit, checked only when starting a container).
+- **User detail (`/__af/admin/u/<sub>`):**
+  - **Container:** live awake/asleep/stopped state and idle or lease countdown, **Keep awake** (1 or 2 hours), and **Stop, saving first**.
+  - **Backups:** list of backups with size and verification status, plus streaming `.sqsh` downloads from R2 (recorded in the audit trail; a download holds that person's chats and files, and any passwords or keys in them).
+  - **`config.yaml` (`/__af/admin/u/<sub>/config`):** view, edit, upload (strips BOM/CRLF), or download the account's R2 `config.yaml`. Inline credentials are refused (reference `.env` via `key_env` instead). Each account's `config.yaml` is written into its container on every start; admin edits snapshot and restart a running container, and Hermes's own changes (such as `/model`) are copied back to R2 at each snapshot.
+  - **Effective config, keys & per-user `.env`:** resolved role and precedence (`per-user override > assigned role > group, domain, and default assignments`), write-only sealed provider keys (`user > role > Worker secret`), and write-only sealed per-user `.env` variables (useful even without a role).
+  - **Role, overrides & Apply now:** assign or clear a direct role, set per-user overrides (role, gateway name, default model), or click **Apply now** to snapshot and restart on next visit (if the snapshot fails, the container stays up and nothing changes).
+- **Roles (`/__af/admin/roles`):** roles are backed by the same R2 templates as `scripts/templates.mjs`. From here you can list and create roles, pre-assign users by email before their first login, edit a role's provider key / first-boot default model and seed `config.yaml` (`/__af/admin/roles/<role>/config`), or edit the **Base `config.yaml` and shared `.env` variables** (`/__af/admin/base-config`) used to seed accounts without a role `config.yaml` and inject shared `.env` keys for everyone. Only provider keys and the first-boot default model come from a role's provider settings — models shown in Hermes's picker, endpoints, gateway names, and headers are configured in `config.yaml`. Roles make setup easy and aren't access limits: provider keys live in each user's `.env`, so their agent can use whatever the key allows.
+- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions, recording timestamps, actors, actions, targets, and non-secret details (never key or `.env` values).
+- **Theme (`/__af/admin/theme`):** per-browser cookie-backed dark theme selector (`Ember`, `Lantern`, or custom `#rrggbb` colors with contrast warnings).
 
-An admin can also see and control a user's container from their page, and download a backup: streamed from R2 and recorded in the audit trail. A download holds that person's chats and files, and any passwords or keys in them. There's an optional limit on containers awake at once, 0 for none, checked only when starting one.
-
-Keys are write-only, and sealed in KV. Screens show only whether one is set and when it changed. Order: user, then role, then the Worker secret the provider names.
-
-Every change applies at the user's next boot, and the Users screen shows who's waiting. A user's page can apply it now: that snapshots and then restarts, and if the snapshot fails, nothing changes. A role's default model follows a role change only if the user hasn't picked their own. `config_defaults` applies once and is then the user's. Each account's config.yaml is kept in R2 and written into its container on every start. Admin edits there restart a running container; Hermes' own changes (such as `/model`) are copied back to R2 at each snapshot.
-
-The picker shows a model's cost at the start of its name: `..$` low, `.$$` medium, `$$$` high, `*$$$` far above the rest. It's ordinary Hermes config: a model alias maps the shown name to the real ID. The list is `config/model-tiers.json`, shared by every role; edit it with `scripts/templates.mjs tiers` (`low`, `medium`, `high`, `premium`) or by typing the mark before the model in a role's model list. A model with no entry shows no mark.
-
-A picker name reads like `$$$ Claude Haiku 4.5 (200k)` or `.$$ CF Qwen 3.8 27b (262k)`: mark, `CF` for a Workers AI model, display name, context length. The display name is the optional `name` on the model in the template, or the third item after the ID on a role form line; without one it comes from the ID, with spaces for hyphens. Only the real ID goes to the API. The gaps in a name are U+2800, a blank that isn't whitespace, because the webapp refuses a pick containing a real space once a chat is running. The model in use shows under its real name.
-
-Marks use a blended price per million tokens, (3 x input + output) / 4: low under $0.50, medium up to $1.50, high up to $3, premium above $3. Workers AI models use Cloudflare's prices, and Claude models use Anthropic's API prices. Haiku 5.5 uses its price for prompts over 100,000 tokens, because agent sessions can reach that.
+Keys and `.env` values are write-only and sealed in KV; screens show only whether one is set and when it changed. Non-`config.yaml` changes apply at the user's next boot (or immediately via **Apply now**), and the Users screen shows who is waiting. A role's default model follows a role change only if the user hasn't picked their own, and `config_defaults` applies once and is then the user's.
 
 New homes start in dark mode, through Hermes's own preferences file. A user can change it, and a choice they've made is never replaced.
 
