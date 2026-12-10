@@ -34,37 +34,101 @@ Store `MASTER_KEY` somewhere safe too. Without it, everything encrypted in KV is
 
 ## 4. Deploy
 
+You can deploy from GitHub Actions (recommended for gated production deploys), Cloudflare Workers Builds, or your local machine (useful for initial bootstrap and manual deploys).
+
+### From GitHub Actions
+
+`.github/workflows/deploy-prod.yml` provides a manual production deployment workflow with safety checks:
+
+- **Manual trigger & concurrency:** Runs only on `workflow_dispatch`, serialized with `concurrency: { group: deploy-production, cancel-in-progress: false }` so overlapping deploys cannot collide.
+- **Repository guard:** The deploy job checks `if: github.repository == ...` so forks do not accidentally trigger deploys. Update `github.repository` in `.github/workflows/deploy-prod.yml` to your own `<owner>/<repo>` if forking or self-hosting.
+- **GitHub Environment protection:** Create a GitHub Environment named `production` in **Settings → Environments** with:
+  - **Required reviewers** enabled (so every production deploy requires manual approval).
+  - **Deployment branches and tags** restricted to `main` only.
+
+#### Environment Secrets
+
+Store **all** configuration values in `production` **Environment Secrets** — never in Environment or Repository Variables on a public repo (Variables are logged in plain text and more easily exposed).
+
+**Required Environment Secrets:**
+
+| Secret | Example / value |
+|---|---|
+| `CF_API_TOKEN` | Scoped Cloudflare API token (see permissions below) |
+| `CLOUDFLARE_ACCOUNT_ID` | `<ACCOUNT_ID>` |
+| `AF_WORKER_NAME` | `agent-flare` |
+| `AF_HOSTNAME` | `agents.example.com` |
+| `ACCESS_TEAM_DOMAIN` | `your-team.cloudflareaccess.com` |
+| `ACCESS_AUD_TAG` | Application AUD tag from step 1 |
+| `AF_KV_ID` | `<KV_ID>` from step 2 |
+| `AF_R2_BUCKET` | `agent-flare-state` |
+| `AF_ADMIN_EMAILS` | `admin@example.com` (comma-separated) |
+| `AF_INSTANCE_TYPE` | `standard-2` or custom `vcpu,memory_mib,disk_mb` (e.g. `0.5,4096,16000`) |
+| `AF_MAX_INSTANCES` | `10` |
+| `AF_DEV_SANDBOX_WORKER` | `cf-dev-sandbox` (sidecar Worker name; if you don't use dev sandboxes in a fork, remove it from the workflow's required-secrets check) |
+
+**Optional Environment Secrets:**
+
+| Secret | Default / behavior |
+|---|---|
+| `AF_FORGOTTEN_TAB_CAP_HOURS` | Default `12` — hours after last user tap/keystroke before stopping a container even if busy |
+| `AF_SNAPSHOT_CRON` | Default `*/5 * * * *` — cron expression for periodic container snapshots |
+| `AF_TEMPLATE_SECRETS` | Default empty — comma-separated Worker secret names templates may reference as `$NAME` |
+| `AF_LOCAL_INFERENCE_SERVICE_ID` | `<VPC_SERVICE_UUID>` — optional Workers VPC Service UUID for a private inference endpoint; unset strips the binding |
+| `AF_IMAGE` | Default `./Dockerfile` — pre-pushed registry image (e.g. `registry.cloudflare.com/<ACCOUNT_ID>/agent-flare:<tag>`) to skip building in CI |
+
+> **NEVER put `MASTER_KEY` in GitHub Actions or CI.** Set `MASTER_KEY` once out-of-band on the Cloudflare Worker with `npx wrangler secret put MASTER_KEY` (step 3). `wrangler deploy` (with `"keep_vars": true` in `wrangler.example.jsonc`) preserves existing Worker secrets across deploys. Overwriting `MASTER_KEY` breaks decryption of every sealed user credential stored in KV.
+
+#### Cloudflare API token permissions
+
+Create a dedicated API token for `CF_API_TOKEN` scoped to your account and zone with:
+
+- **Workers Scripts: Edit**
+- **Containers / Container Registry** (push/manage container images and rollouts)
+- **Custom Domains** (Workers custom domain / zone DNS binding for `AF_HOSTNAME`)
+- **Workers VPC: Bind** (only required if `AF_LOCAL_INFERENCE_SERVICE_ID` is set)
+
+Do **not** attach a single-IP allowlist to `CF_API_TOKEN` when running on GitHub-hosted `ubuntu-latest` runners, as GitHub Actions egress IPs rotate dynamically.
+
+#### Active-container rollout behavior
+
+Cloudflare Containers default to `rollout_active_grace_period: 0`: deploying a new container image replaces running instances immediately instead of waiting for active sessions to drain. Prefer running production deploys during quiet windows, or snapshot awake users first via `/__af/admin` so in-progress state is saved to R2 before containers restart.
+
 ### From GitHub (Workers Builds)
 
 Fork this repo, then in the dashboard: Workers & Pages → Create → Import a repository.
 
 - **Build command:** `node scripts/render-wrangler.mjs`
 - **Deploy command:** `npx wrangler deploy`
-- **Build variables:** the ones below
+- **Build variables:** the `scripts/render-wrangler.mjs` options below
 
 | Variable | Example | Required |
 |---|---|---|
 | `AF_HOSTNAME` | `agents.example.com` | Yes |
-| `ACCESS_TEAM_DOMAIN` | `myteam.cloudflareaccess.com` | Yes |
+| `ACCESS_TEAM_DOMAIN` | `your-team.cloudflareaccess.com` | Yes |
 | `ACCESS_AUD_TAG` | from step 1 | Yes |
-| `AF_KV_ID` | from step 2 | Yes |
-| `AF_ADMIN_EMAILS` | `you@example.com` | No |
+| `AF_KV_ID` | `<KV_ID>` from step 2 | Yes |
+| `AF_ADMIN_EMAILS` | `admin@example.com` | No |
 | `AF_R2_BUCKET` | default `agent-flare-state` | No |
 | `AF_MAX_INSTANCES` | default `10`: at most this many users awake at once | No |
 | `AF_INSTANCE_TYPE` | default `standard-2` (1 vCPU, 6 GiB, 12 GB). A named type, or custom `vcpu,memory_mib,disk_mb` such as `0.5,4096,16000`. The image needs about 10.4 GB of disk, so `standard-1` (8 GB) is too small | No |
 | `AF_WORKER_NAME` | default `agent-flare` | No |
+| `AF_FORGOTTEN_TAB_CAP_HOURS` | default `12`: hours after last tap/keystroke before a container stops even while busy | No |
+| `AF_SNAPSHOT_CRON` | default `*/5 * * * *`: cron schedule for periodic snapshots | No |
+| `AF_TEMPLATE_SECRETS` | default empty: comma-separated Worker secret names templates may reference as `$NAME` | No |
+| `AF_IMAGE` | default `./Dockerfile`: pre-pushed registry image to run instead of building locally | No |
 | `AF_DEV_SANDBOX_WORKER` | `cf-dev-sandbox` | No — enables per-user dev sandboxes (route A). Requires the sidecar Worker deployed in the same account; unset strips the feature entirely. See below. |
-| `AF_LOCAL_INFERENCE_SERVICE_ID` | `123e4567-…` (UUID) | No — enables the optional private inference endpoint (Workers VPC Service). Unset strips the feature entirely. See below. |
+| `AF_LOCAL_INFERENCE_SERVICE_ID` | `<VPC_SERVICE_UUID>` | No — enables the optional private inference endpoint (Workers VPC Service). Unset strips the feature entirely. See below. |
 
 Every push to your production branch redeploys.
 
-### From your machine
+### From your machine (initial bootstrap / manual deploy)
 
-Needs Docker running.
+Needs Docker running. Uses the same `scripts/render-wrangler.mjs` variables listed above:
 
 ```bash
-export AF_HOSTNAME=agents.example.com ACCESS_TEAM_DOMAIN=myteam.cloudflareaccess.com \
-       ACCESS_AUD_TAG=... AF_KV_ID=... AF_ADMIN_EMAILS=you@example.com
+export AF_HOSTNAME=agents.example.com ACCESS_TEAM_DOMAIN=your-team.cloudflareaccess.com \
+       ACCESS_AUD_TAG=... AF_KV_ID=<KV_ID> AF_ADMIN_EMAILS=admin@example.com
 node scripts/render-wrangler.mjs
 npx wrangler deploy
 ```

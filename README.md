@@ -199,7 +199,10 @@ Admins are listed in the `ADMIN_EMAILS` var.
 
 ## Deploying
 
-See [ONBOARDING.md](ONBOARDING.md).
+See [ONBOARDING.md](ONBOARDING.md) for full setup and deployment options:
+
+- **GitHub Actions (`.github/workflows/deploy-prod.yml`):** manual `workflow_dispatch` production deploys gated by a `production` GitHub Environment (required reviewer, `main` branch policy, and Environment Secrets). See [From GitHub Actions](ONBOARDING.md#from-github-actions).
+- **Workers Builds or local CLI:** initial bootstrap or manual deploys via `scripts/render-wrangler.mjs` and `wrangler deploy`.
 
 ## Debugging a container
 
