@@ -92,7 +92,7 @@ Do **not** attach a single-IP allowlist to `CF_API_TOKEN` when running on GitHub
 
 #### Active-container rollout behavior
 
-Cloudflare Containers default to `rollout_active_grace_period: 0`: deploying a new container image replaces running instances immediately instead of waiting for active sessions to drain. Prefer running production deploys during quiet windows, or snapshot awake users first via `/__af/admin` so in-progress state is saved to R2 before containers restart.
+Cloudflare Containers default to `rollout_active_grace_period: 0`: deploying a new container image replaces running instances immediately instead of waiting for active sessions to drain. Prefer running production deploys during quiet windows, or save awake users' state first via `/__af/admin` (**Stop, saving first** on each user's page, or `POST /__af/admin/users/:sub/snapshot`) so in-progress state is saved to R2 before containers restart.
 
 ### From GitHub (Workers Builds)
 
@@ -225,7 +225,23 @@ curl -s -o /dev/null -w '%{http_code}\n' https://agents.example.com/     # 302 t
 # Reload. The starting page shows, and your change is still there.
 ```
 
-Check `/__af/admin/users` for backup counts, and `npx wrangler tail` for logs.
+Check `/__af/admin` (or the JSON endpoint `/__af/admin/users`) for user status and backup counts, and `npx wrangler tail` for logs.
+
+## Admin console (`/__af/admin`)
+
+Users listed in `ADMIN_EMAILS` can access the server-rendered admin UI at `/__af/admin` (admins cannot be changed from the UI itself):
+
+- **Users (`/__af/admin`):** lists all users with container status, backup count, role, selected provider, and whether config changes are waiting for next boot, plus the global **Containers awake at once** limit (`0` for no limit).
+- **User pages (`/__af/admin/u/<sub>`):**
+  - **Container controls:** see awake/asleep/stopped state and idle or lease timer, **Keep awake** (1 or 2 hours), or **Stop, saving first**.
+  - **Backups:** inspect backup timestamps, sizes, and verification status, and stream `.sqsh` backup downloads (logged to Audit).
+  - **`config.yaml` (`/__af/admin/u/<sub>/config`):** view, edit, upload, or download that account's R2 `config.yaml` (validated YAML, inline secrets refused; saving snapshots and restarts a running container).
+  - **Effective config, keys & `.env` variables:** inspect resolved role/precedence, set or clear write-only sealed provider keys and per-user `.env` variables, assign a role, set per-user overrides (role, gateway name, default model), or click **Apply now** (snapshots first, then restarts on next visit).
+- **Roles (`/__af/admin/roles`):** list and create roles (R2 templates), pre-assign users by email before first login, edit each role's provider key / first-boot default model and seed `config.yaml` (`/__af/admin/roles/<role>/config`), and edit the **Base `config.yaml` & shared `.env` variables** (`/__af/admin/base-config`) that seed accounts without a role `config.yaml`. Models, endpoints, gateway names, and headers are configured in `config.yaml` (not pushed from the role provider form).
+- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions (never stores key or `.env` values).
+- **Theme (`/__af/admin/theme`):** per-browser dark theme switcher (`Ember`, `Lantern`, or custom `#rrggbb` colors with contrast warnings).
+
+Admin JSON endpoints (`GET /__af/admin/users`, `POST /__af/admin/users/:sub/{stop,snapshot,prune}`, and `PUT /__af/admin/prefill/:email`) are also documented in [README.md](README.md#routes).
 
 ## Troubleshooting
 
