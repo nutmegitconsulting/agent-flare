@@ -93,7 +93,7 @@ Each entry in `providers`:
 | `key_env` | The `.env` variable holding the credential |
 | `gateway_id` | `api_token` only. Validated, but not sent: config.yaml comes from the role's document |
 | `model` | The model to select. Defaults to the first of `models` |
-| `models` | Model IDs (optional `context_length` and `max_length`). Validated and used for first-boot default selection fallback, not written to `config.yaml` |
+| `models` | Model IDs, with `context_length` and `max_length` |
 | `api_mode`, `discover_models` | Optional; defaults `chat_completions`, `false` |
 | `extra_headers` | Optional. Validated, but not sent: put request headers in the role's config.yaml. A header carrying a credential must read it as `"Bearer ${VAR}"`, with `VAR` set through `env` |
 
@@ -137,18 +137,17 @@ Deployments that run their own OpenAI-compatible inference server (Ollama, vLLM,
 
 `/__af/admin` is a server-rendered admin UI for people in `ADMIN_EMAILS` (which is a Worker variable and cannot be changed from the UI). Its navigation bar covers **Users**, **Roles**, **Audit**, and **Theme**:
 
-- **Users (`/__af/admin`):** every user who has logged in or has backups, showing container status, backup count, role, selected provider, and whether changes are waiting for next boot, plus an optional **Containers awake at once** limit (`0` for no limit, checked only when starting a container).
+- **Users (`/__af/admin`):** every user who has logged in or has backups, showing container status, backup count, role, and whether config changes are waiting for next boot, plus an optional **Containers awake at once** limit (`0` for no limit, checked only when starting a container).
 - **User detail (`/__af/admin/u/<sub>`):**
   - **Container:** live awake/asleep/stopped state and idle or lease countdown, **Keep awake** (1 or 2 hours), and **Stop, saving first**.
   - **Backups:** list of backups with size and verification status, plus streaming `.sqsh` downloads from R2 (recorded in the audit trail; a download holds that person's chats and files, and any passwords or keys in them).
   - **`config.yaml` (`/__af/admin/u/<sub>/config`):** view, edit, upload (strips BOM/CRLF), or download the account's R2 `config.yaml`. Inline credentials are refused (reference `.env` via `key_env` instead). Each account's `config.yaml` is written into its container on every start; admin edits snapshot and restart a running container, and Hermes's own changes (such as `/model`) are copied back to R2 at each snapshot.
-  - **Effective config, keys & per-user `.env`:** resolved role and precedence (`per-user override > assigned role > group, domain, and default assignments`), write-only sealed provider keys (`user > role > Worker secret`), and write-only sealed per-user `.env` variables (useful even without a role).
-  - **Role, overrides & Apply now:** assign or clear a direct role, set per-user overrides (role, gateway name, default model), or click **Apply now** to snapshot and restart on next visit (if the snapshot fails, the container stays up and nothing changes).
-- **Roles (`/__af/admin/roles`):** roles are backed by the same R2 templates as `scripts/templates.mjs`. From here you can list and create roles, pre-assign users by email before their first login, edit a role's provider key / first-boot default model and seed `config.yaml` (`/__af/admin/roles/<role>/config`), or edit the **Base `config.yaml` and shared `.env` variables** (`/__af/admin/base-config`) used to seed accounts without a role `config.yaml` and inject shared `.env` keys for everyone. Only provider keys and the first-boot default model come from a role's provider settings — models shown in Hermes's picker, endpoints, gateway names, and headers are configured in `config.yaml`. Roles make setup easy and aren't access limits: provider keys live in each user's `.env`, so their agent can use whatever the key allows.
-- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions, recording timestamps, actors, actions, targets, and non-secret details (never key or `.env` values).
+  - **Per-user `.env`, role & Apply now:** manage write-only sealed per-user `.env` variables, assign or clear a direct role, and click **Apply now** to snapshot and restart on next visit (if the snapshot fails, the container stays up and nothing changes).
+- **Roles (`/__af/admin/roles`):** roles are backed by the same R2 templates as `scripts/templates.mjs`. From here you can list and create roles, pre-assign users by email before their first login, edit a role's seed `config.yaml` (`/__af/admin/roles/<role>/config`), or edit the **Base `config.yaml` and shared `.env` variables** (`/__af/admin/base-config`) used to seed accounts without a role `config.yaml` and inject shared `.env` values for everyone.
+- **Audit (`/__af/admin/audit`):** append-only log of the newest 100 admin actions, recording timestamps, actors, actions, targets, and non-secret details (never secret or `.env` values).
 - **Theme (`/__af/admin/theme`):** per-browser cookie-backed dark theme selector (`Ember`, `Lantern`, or custom `#rrggbb` colors with contrast warnings).
 
-Keys and `.env` values are write-only and sealed in KV; screens show only whether one is set and when it changed. Non-`config.yaml` changes apply at the user's next boot (or immediately via **Apply now**), and the Users screen shows who is waiting. A role's default model follows a role change only if the user hasn't picked their own, and `config_defaults` applies once and is then the user's.
+`.env` values are write-only and sealed in KV; screens show only whether one is set and when it changed. Non-`config.yaml` changes apply at the user's next boot (or immediately via **Apply now**), and the Users screen shows who is waiting. `config_defaults` applies once and is then the user's.
 
 New homes start in dark mode, through Hermes's own preferences file. A user can change it, and a choice they've made is never replaced.
 
@@ -190,7 +189,7 @@ Everything is behind Access. Anything not listed goes to the caller's Hermes web
 | `POST /__af/activity` | The chip reporting a tap or keystroke |
 | `POST /__af/wake` | Allow it to start again |
 | `/__af/admin` | Admins: the screens above |
-| `GET /__af/admin/users` | Admins: all users, their backups, and their selected inference provider |
+| `GET /__af/admin/users` | Admins: all users, their container status, and their backups |
 | `POST /__af/admin/users/:sub/{stop,snapshot,prune}` | Admins: act on a user |
 | `PUT /__af/admin/prefill/:email` | Admins: pre-set a user's `.env` values |
 
