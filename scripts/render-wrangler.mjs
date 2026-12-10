@@ -3,6 +3,7 @@
 // tracked repo holds no deployment details. Used locally and by the GitHub deploy workflow.
 //   AF_HOSTNAME  ACCESS_TEAM_DOMAIN  ACCESS_AUD_TAG  AF_KV_ID   required
 //   AF_R2_BUCKET  AF_ADMIN_EMAILS  AF_MAX_INSTANCES  AF_WORKER_NAME  AF_TEMPLATE_SECRETS   optional
+//   AF_FORGOTTEN_TAB_CAP_HOURS  AF_SNAPSHOT_CRON   optional
 //   AF_INSTANCE_TYPE   container size per user: a named type (standard-1) or custom vcpu,memory_mib,disk_mb
 //                      (0.5,4096,16000); default standard-2
 //   AF_IMAGE   a pushed registry image to run instead of building ./Dockerfile
@@ -41,6 +42,8 @@ const replacements = [
   ['"max_instances": 10', `"max_instances": ${Number(env.AF_MAX_INSTANCES) || 10}`],
   ['"instance_type": "standard-2"', `"instance_type": ${instanceType(env.AF_INSTANCE_TYPE)}`],
   ['"TEMPLATE_SECRETS": ""', `"TEMPLATE_SECRETS": "${env.AF_TEMPLATE_SECRETS || ""}"`],
+  ['"FORGOTTEN_TAB_CAP_HOURS": "12"', `"FORGOTTEN_TAB_CAP_HOURS": "${env.AF_FORGOTTEN_TAB_CAP_HOURS?.trim() || "12"}"`],
+  ['"*/5 * * * *"', `"${env.AF_SNAPSHOT_CRON?.trim() || "*/5 * * * *"}"`],
   ['"image": "./Dockerfile"', `"image": "${env.AF_IMAGE || "./Dockerfile"}"`],
 ];
 let text = readFileSync("wrangler.example.jsonc", "utf8");
