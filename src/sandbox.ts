@@ -25,7 +25,7 @@ import { renderProviders } from "./providers";
 import { pruneSnapshots } from "./prune";
 import { deriveUserSecret, getSealed, prefillKey, seal, sealedFilesKey, unseal } from "./secrets";
 import { underAwakeCap } from "./settings";
-import { fetchAccessGroups, loadAssignments, loadTiers, templateSecrets } from "./templates";
+import { fetchAccessGroups, loadAssignments, templateSecrets } from "./templates";
 import { DEV_SANDBOX_INTERNAL_HOST } from "./gateway";
 
 /**
@@ -292,12 +292,11 @@ export class AgentSandbox extends Sandbox<Env> {
 
     const keys = Object.fromEntries(await Promise.all(effective.providers.map(async (p) =>
       [p.name, await resolveProviderKey(env, identity.email, templateName, p)] as const)));
-    const tiers = await loadTiers(env.BACKUP_BUCKET);
     const providers = renderProviders(effective.providers, keys);
     warnings.push(...providers.warnings);
     const providerCount = effective.providers.length;
     const fingerprint = await configFingerprint(
-      effective, await bootKeyStatuses(env, identity.email, templateName, effective.providers), tiers);
+      effective, await bootKeyStatuses(env, identity.email, templateName, effective.providers));
     const namedEnv = await resolveEnv(env, identity.email);
     await this.ctx.storage.put(IDENTITY_KEY, { ...identity, groups });
 
