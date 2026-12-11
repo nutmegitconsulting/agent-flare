@@ -28,12 +28,13 @@ AF_IMAGE=registry.cloudflare.com/<account id>/$TAG AF_WRANGLER_OUT=wrangler.prod
 node scripts/check-deploy.mjs wrangler.prod.jsonc
 npx wrangler deploy --config wrangler.prod.jsonc
 ```
-Then watch the rollout (the agent's `rollouts.py`). Containers started before it finishes can run the old image and plugin. Check by opening the chip's menu, whose wording says "or an agent is working" on the current plugin. Templates: `node scripts/templates.mjs push templates/team`, `tiers templates/model-tiers.json`.
+Then watch the rollout (the agent's `rollouts.py`). Containers started before it finishes can run the old image and plugin. Check by opening the chip's menu, whose wording says "or an agent is working" on the current plugin. Templates: `node scripts/templates.mjs push templates/team`.
 
 The deploy token expires **2026-11-08 04:59 UTC**. It has R2 read and write, Containers, Workers and Email Sending. It gets 403 on Email Routing and on zone rulesets, so WAF rules are Chris's to create.
 
 ### What's unfinished
 
+- *Superseded (2026-12-10): Cost marks, picker aliases, `config/model-tiers.json`, and `scripts/templates.mjs tiers` below were removed once accounts moved to raw `config.yaml` documents.*
 - Cost marks and Claude models (Chris, 2026-11-06): **live**, Worker version `b3a49af1`, commit `9dff0e1`, template and tiers pushed. Tested as primus@ on production (n=1 each): Claude Haiku 5.5, Haiku 4.5, Sonnet 5.5 and Opus 5.5 each picked and answered, the last three in a running chat. The pill shows the new model only after the next turn. Gateway logs weren't readable with the deploy token, so the model used is from the pill. Not tested: saving the role form, Workers AI picks with the new names, the container suite with U+2800. `..$`, `.$$`, `$$$`, `*$$$`, with Claude scored on Anthropic's API prices and called through the existing `cloudflare-gateway` provider (`anthropic/...`, Anthropic key stored on the gateway). Do not add an Anthropic provider. primus@ is an admin now, on Chris's word. Premium cutoff above $3 blended is my choice, so Sonnet 5.5 is premium.
 - Picker names (Chris, 2026-11-06): `$$$ Claude Haiku 4.5 (200k)`, `.$$ CF Qwen 3.8 27b (262k)`. Display only; the alias sends the real ID. Gaps are U+2800, not spaces: real spaces display, and work when picked before a chat starts, but a pick in a running chat fails with `use_session_mutation_model` (measured, n=1). Cause, read in the bundle: the webapp's pick parser splits on `\s+`, so it falls back to `config.set`, which the backend refuses. `switch_model` itself accepts spaces, so that function-level check isn't enough. Haiku 5.5 is `.$$` with a 1M context (Chris).
 - SSH removed (Chris, 2026-11-06): no `openssh-server`, no `sshd` in `start-hermes.sh`; `openssh-client` stays for agents' outbound git. `ssh.enabled` stays explicitly `false`, because Cloudflare's docs say the default is `true` and Wrangler 4.156's schema says `false`. README has the steps to turn it on. The docs don't say whether an image needs its own SSH server, and that's untested. **Live image still has `sshd` until the next image rollout.** `wrangler.jsonc` (local test config) moved to `AgentSandbox` and `image_vars`; it validates in a dry run, but the e2e suite hasn't been run on it.
@@ -425,6 +426,8 @@ So activity is now a tap or keystroke the chip reports, and the cap is only the 
 
 ## Tier marks and dark mode (2026-11-05)
 
+*Superseded (2026-12-10): Tier marks, `model_aliases` generation, and `config/model-tiers.json` were removed; dark mode seeding remains.*
+
 Chris: vanilla Hermes, with no patch and no new plugin code. A plugin mark and a webapp patch were both built and removed. The Access auth plugin stays, because login depends on it.
 
 - **Superseded 2026-11-06 by the cost marks, see Handoff.** **Tier marks are plain config:** `model_aliases` maps a shown name such as `+glm-5.3` to its real ID. Chris chose `-` low, `|` medium, `+` high. The webapp strips a leading hyphen and refuses to switch to one, so low uses the minus sign U+2212, which looks the same; the role form also accepts a typed hyphen. Names have no space after the mark, because the webapp can't switch to a name with a space in a running session.
@@ -455,7 +458,7 @@ Details are under "Found while deploying".
 
 ## Not proven yet
 
-0. With a real login: the admin screens, "Apply now", tier marks in the picker, and dark mode
+0. With a real login: the admin screens, "Apply now", and dark mode
 1. Stop and restore in production. Chris plans to test from a desktop: `fetch('/__af/stop',{method:'POST'})` in the console, then reload. This also covers restore memory behavior on production Durable Objects (`SANDBOX_TRANSPORT=rpc`)
 2. The container's proxy peer address being in `trusted_proxies`. In browser dev tools, the session cookies should start `__Host-` and be `Secure`. If they don't, sign-in still works but the cookies are weaker
 3. `cf-aig-metadata` user tags showing in Gateway logs
