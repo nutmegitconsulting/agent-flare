@@ -7,7 +7,7 @@
  *
  * Non-secret only. R2 holds no key values; those are sealed in KV (see credentials.ts).
  */
-import type { GatewayProviderEntry, ModelTiers } from "./providers";
+import type { GatewayProviderEntry } from "./providers";
 import { loadAssignments, loadTemplate, pickTemplate, type ResolvedTemplate } from "./templates";
 
 export interface UserOverride {
@@ -15,8 +15,6 @@ export interface UserOverride {
   role?: string;
   /** Gateway for this user's api_token providers. */
   gateway_id?: string;
-  /** Replaces the role's list of models shown in the picker. */
-  models?: string[];
   /** Model selected for this user, until they choose another. */
   default_model?: string;
 }
@@ -51,11 +49,7 @@ export function applyOverride(entries: GatewayProviderEntry[], override: UserOve
       next.gateway_id = override.gateway_id;
       next.base_url = withGateway(entry.base_url, override.gateway_id);
     }
-    if (override.models?.length) {
-      next.models = Object.fromEntries(override.models.map((id) => [id, entry.models[id] ?? {}]));
-      if (next.model && !override.models.includes(next.model)) next.model = undefined;
-    }
-    if (override.default_model && override.default_model in next.models) next.model = override.default_model;
+    if (override.default_model) next.model = override.default_model;
     return next;
   });
 }
@@ -80,12 +74,10 @@ export async function resolveEffective(
 }
 
 /** Changes when something that only applies at boot changes. Holds no secret values. */
-export async function configFingerprint(effective: Effective, keys: unknown = null, tiers: ModelTiers = {}): Promise<string> {
+export async function configFingerprint(effective: Effective, keys: unknown = null): Promise<string> {
   const t = effective.template;
-  const shown = effective.providers.flatMap((p) => Object.keys(p.models)).sort().map((id) => [id, tiers[id] ?? null]);
   const text = JSON.stringify({
     keys,
-    tiers: shown,
     role: effective.role,
     providers: effective.providers,
     defaults: t?.configDefaults ?? null,
