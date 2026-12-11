@@ -144,7 +144,7 @@ See `README.md`. In short: Browser -> Access -> Worker -> per-user Sandbox -> He
 
 - Hostname `agents.shipleybuilds.ai`, Worker `agent-flare`, image tag `9765e5d`, deployed from commit `4e1fd74`. Access app "agents" (Chris's) covers it, and that hostname only.
 - `workers_dev` and `preview_urls` are off. The Access app also lists a workers.dev name; nothing serves there.
-- R2 `agent-flare-state`, KV `agent-flare-credentials`, secrets `MASTER_KEY` and `CLOUDFLARE_AI_API_TOKEN`, two crons, template `team` assigned as the default, tiers in `config/model-tiers.json`.
+- R2 `agent-flare-state`, KV `agent-flare-credentials`, secrets `MASTER_KEY` and `CLOUDFLARE_AI_API_TOKEN`, two crons, template `team` assigned as the default, tiers in `config/model-tiers.json` (superseded 2026-12-10: no longer read; safe to delete).
 - Local, gitignored: `wrangler.prod.jsonc`, `templates/team/`, `templates/assignments.json`. `wrangler.jsonc` is the local test config, kept separate.
 - A copy of `MASTER_KEY` is in `~/.config/agent-flare-master-key`, mode 600. Losing the key loses everything sealed in KV.
 
