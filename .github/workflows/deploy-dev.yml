@@ -37,6 +37,10 @@ jobs:
           AF_KV_ID: ${{ secrets.AF_KV_ID }}
           AF_R2_BUCKET: ${{ secrets.AF_R2_BUCKET }}
           AF_ADMIN_EMAILS: ${{ secrets.AF_ADMIN_EMAILS }}
+          AF_DEV_SANDBOX_WORKER: ${{ vars.AF_DEV_SANDBOX_WORKER || secrets.AF_DEV_SANDBOX_WORKER }}
+          AF_CODE_HOSTNAME: ${{ vars.AF_CODE_HOSTNAME || secrets.AF_CODE_HOSTNAME }}
+          AF_AI_PROXY_WORKER: ${{ vars.AF_AI_PROXY_WORKER || secrets.AF_AI_PROXY_WORKER }}
+          AF_AI_PROXY_HOSTNAME: ${{ vars.AF_AI_PROXY_HOSTNAME || secrets.AF_AI_PROXY_HOSTNAME }}
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
           AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
           AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}

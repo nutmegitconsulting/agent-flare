@@ -8,6 +8,8 @@
 //                      (0.5,4096,16000); default standard-2
 //   AF_IMAGE   a pushed registry image to run instead of building ./Dockerfile
 //   AF_DEV_SANDBOX_WORKER  optional: sidecar Worker name; enables the per-user dev-sandbox feature
+//   AF_AI_PROXY_WORKER     optional: curated AI proxy Worker name; enables http://ai.internal/v1
+//   AF_CODE_HOSTNAME       optional: secondary hostname for OpenVSCode-Server (e.g. code.example.com)
 //   AF_LOCAL_INFERENCE_SERVICE_ID  optional: Workers VPC Service ID; enables the private inference endpoint
 //   AF_WRANGLER_OUT   file to write; default wrangler.jsonc
 import { readFileSync, writeFileSync } from "node:fs";
@@ -45,18 +47,40 @@ const replacements = [
   ['"FORGOTTEN_TAB_CAP_HOURS": "12"', `"FORGOTTEN_TAB_CAP_HOURS": "${env.AF_FORGOTTEN_TAB_CAP_HOURS?.trim() || "12"}"`],
   ['"*/5 * * * *"', `"${env.AF_SNAPSHOT_CRON?.trim() || "*/5 * * * *"}"`],
   ['"image": "./Dockerfile"', `"image": "${env.AF_IMAGE || "./Dockerfile"}"`],
+  ['"AI_PROXY_HOSTNAME": "cf-aig-proxy.dev"', `"AI_PROXY_HOSTNAME": "${env.AF_AI_PROXY_HOSTNAME?.trim() || "cf-aig-proxy.dev"}"`],
 ];
 let text = readFileSync("wrangler.example.jsonc", "utf8");
 
-// Optional dev-sandbox service binding: rendered in with the sidecar Worker's name,
-// or stripped entirely when AF_DEV_SANDBOX_WORKER is unset (feature off).
+// Optional dev-sandbox and ai-proxy service bindings: rendered in with the Worker names,
+// or stripped entirely when neither is set.
 const blockStart = text.indexOf("// BEGIN_DEV_SANDBOX");
 const blockEnd = text.indexOf("// END_DEV_SANDBOX");
 if (blockStart === -1 || blockEnd === -1) throw new Error("template no longer contains the dev-sandbox block");
-if (env.AF_DEV_SANDBOX_WORKER) {
-  text = text.replace('"service": "DEV_SANDBOX_WORKER_NAME"', `"service": "${env.AF_DEV_SANDBOX_WORKER}"`);
+const services = [];
+if (env.AF_DEV_SANDBOX_WORKER) services.push({ binding: "DEV_SANDBOX", service: env.AF_DEV_SANDBOX_WORKER });
+if (env.AF_AI_PROXY_WORKER) services.push({ binding: "AI_PROXY", service: env.AF_AI_PROXY_WORKER });
+if (services.length > 0) {
+  text = text.slice(0, blockStart) + `"services": ${JSON.stringify(services)},` + text.slice(blockEnd + "// END_DEV_SANDBOX".length);
 } else {
   text = text.slice(0, blockStart) + text.slice(blockEnd + "// END_DEV_SANDBOX".length);
+}
+
+// Optional secondary hostname for OpenVSCode-Server (AF_CODE_HOSTNAME).
+const codeRouteStart = text.indexOf("// BEGIN_CODE_ROUTE");
+const codeRouteEnd = text.indexOf("// END_CODE_ROUTE");
+if (codeRouteStart === -1 || codeRouteEnd === -1) throw new Error("template no longer contains the code-route block");
+const codeHostStart = text.indexOf("// BEGIN_CODE_HOSTNAME");
+const codeHostEnd = text.indexOf("// END_CODE_HOSTNAME");
+if (codeHostStart === -1 || codeHostEnd === -1) throw new Error("template no longer contains the code-hostname block");
+if (env.AF_CODE_HOSTNAME?.trim()) {
+  const codeHost = env.AF_CODE_HOSTNAME.trim();
+  text = text.replace("code.example.com", codeHost);
+  text = text.replace("code.example.com", codeHost);
+} else {
+  text = text.slice(0, codeRouteStart) + text.slice(codeRouteEnd + "// END_CODE_ROUTE".length);
+  const hostStart = text.indexOf("// BEGIN_CODE_HOSTNAME");
+  const hostEnd = text.indexOf("// END_CODE_HOSTNAME");
+  text = text.slice(0, hostStart) + text.slice(hostEnd + "// END_CODE_HOSTNAME".length);
 }
 
 // Optional local-inference VPC Service binding: rendered in with the service ID,

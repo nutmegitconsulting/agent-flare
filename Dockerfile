@@ -73,7 +73,7 @@ WORKDIR /home/hermes
 ENV HOME=/home/hermes
 # Tested Hermes commit. The webapp and its auth internals move fast, so bump this
 # deliberately and re-run tests/container/run.sh.
-ARG HERMES_COMMIT=31ce88f86e6cf4a66ef6aa315e4657a31bcf9915
+ARG HERMES_COMMIT=e84079c39520fd83a678a41cbeaab2c01dc4c114
 RUN --mount=type=secret,id=build_ca,uid=1000,required=false \
     . /usr/local/lib/af-build-ca-env \
     && UV_PYTHON_INSTALL_DIR=/opt/uv/python \
