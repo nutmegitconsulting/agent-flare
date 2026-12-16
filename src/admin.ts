@@ -103,7 +103,7 @@ export function page(title: string, body: string, status = 200): Response {
   :focus-visible { outline:2px solid var(--link); outline-offset:2px; }
   @media (pointer:coarse), (max-width:40rem) { input,select,button,nav a { min-height:44px; } }
 </style></head><body>
-<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/audit">Audit</a>${themeForm(context.name, context.path)}</nav>
+<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/audit">Audit</a><a href="/__af/admin/ai">AI Proxy</a>${themeForm(context.name, context.path)}</nav>
 <h1>${e(title)}</h1>${body}</body></html>`, {
     status,
     headers: {

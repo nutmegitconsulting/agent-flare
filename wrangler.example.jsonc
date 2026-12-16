@@ -11,7 +11,12 @@
   // No workers.dev route: every request must arrive through Access on your hostname.
   "workers_dev": false,
   "preview_urls": false,
-  "routes": [{ "pattern": "agents.example.com", "custom_domain": true }],
+  "routes": [
+    { "pattern": "agents.example.com", "custom_domain": true }
+    // BEGIN_CODE_ROUTE
+    , { "pattern": "code.example.com", "custom_domain": true }
+    // END_CODE_ROUTE
+  ],
   "compatibility_date": "2026-08-03",
   "compatibility_flags": ["nodejs_compat"],
   "containers": [
@@ -43,12 +48,13 @@
   "kv_namespaces": [
     { "binding": "CREDENTIALS_KV", "id": "YOUR_KV_NAMESPACE_ID" }
   ],
-  // Optional per-user dev-sandbox sidecar (route A). scripts/render-wrangler.mjs renders the
-  // service name in when AF_DEV_SANDBOX_WORKER is set, and strips this block otherwise.
-  // The sidecar Worker must have workers_dev: false and no routes: it is reachable only
-  // through this binding.
+  // Optional service bindings: dev-sandbox sidecar (AF_DEV_SANDBOX_WORKER) and/or curated AI proxy
+  // (AF_AI_PROXY_WORKER). scripts/render-wrangler.mjs renders the active bindings and strips unused ones.
   // BEGIN_DEV_SANDBOX
-  "services": [{ "binding": "DEV_SANDBOX", "service": "DEV_SANDBOX_WORKER_NAME" }],
+  "services": [
+    { "binding": "DEV_SANDBOX", "service": "DEV_SANDBOX_WORKER_NAME" },
+    { "binding": "AI_PROXY", "service": "AI_PROXY_WORKER_NAME" }
+  ],
   // END_DEV_SANDBOX
   // Optional private inference endpoint: a Workers VPC Service pointing at an HTTP inference
   // server on your private network (e.g. a LAN box behind cloudflared). scripts/render-wrangler.mjs
@@ -75,7 +81,12 @@
     // Worker secrets templates may reference as "$NAME", for example "SHARED_KEY,SEARCH_API_KEY". Comma-separated.
     "TEMPLATE_SECRETS": "",
     // Streams restores instead of loading the whole archive into Durable Object memory.
-    "SANDBOX_TRANSPORT": "rpc"
+    "SANDBOX_TRANSPORT": "rpc",
+    // Public-TLD hostname intercepted via interceptOutboundHttps() for AI_PROXY (no public DNS).
+    "AI_PROXY_HOSTNAME": "cf-aig-proxy.dev"
+    // BEGIN_CODE_HOSTNAME
+    , "CODE_HOSTNAME": "code.example.com"
+    // END_CODE_HOSTNAME
   },
   // Every 5 minutes: snapshots. Every 2 hours: pruning old backups.
   "triggers": {

@@ -16,6 +16,22 @@ export interface Env {
    * The host/port live in the VPC Service definition, not here.
    */
   LOCAL_INFERENCE?: Fetcher;
+  /**
+   * Optional: curated AI Gateway proxy Worker (service binding).
+   * Bound = Hermes can reach it through the container's outbound intercept at
+   * http://ai.internal; unbound = no intercept is registered.
+   */
+  AI_PROXY?: Fetcher;
+  /**
+   * Optional: public-TLD hostname intercepted via container.interceptOutboundHttps()
+   * and routed to AI_PROXY. Default: "cf-aig-proxy.dev" (no public DNS).
+   */
+  AI_PROXY_HOSTNAME?: string;
+  /**
+   * Optional: secondary hostname for OpenVSCode-Server (e.g. "code.example.com").
+   * Requests to this hostname route directly to DEV_SANDBOX without waking AgentSandbox.
+   */
+  CODE_HOSTNAME?: string;
   /** Snapshots, indexes, templates and assignments. No secrets. */
   BACKUP_BUCKET: R2Bucket;
   /** Per-user secrets, always encrypted with MASTER_KEY. See secrets.ts. */

@@ -26,7 +26,7 @@ import { pruneSnapshots } from "./prune";
 import { deriveUserSecret, getSealed, prefillKey, seal, sealedFilesKey, unseal } from "./secrets";
 import { underAwakeCap } from "./settings";
 import { fetchAccessGroups, loadAssignments, templateSecrets } from "./templates";
-import { DEV_SANDBOX_INTERNAL_HOST } from "./gateway";
+import { DEFAULT_AI_PROXY_HOSTNAME, DEV_SANDBOX_INTERNAL_HOST } from "./gateway";
 
 /**
  * Fake hostname the container uses to reach the private inference endpoint. The
@@ -219,7 +219,10 @@ export class AgentSandbox extends Sandbox<Env> {
     // re-registering here covers both. Fail-soft: a failed registration only
     // means the plugin's URL won't resolve until the next hydrate.
     const surface = this.ctx as unknown as {
-      container?: { interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void> };
+      container?: {
+        interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void>;
+        interceptOutboundHttps?: (addr: string, binding: Fetcher) => Promise<void>;
+      };
       exports?: Record<string, (options: { props: { sub: string } }) => Fetcher>;
     };
     if (this.env.DEV_SANDBOX) {
@@ -249,6 +252,23 @@ export class AgentSandbox extends Sandbox<Env> {
           await surface.container.interceptOutboundHttp(LOCAL_INFERENCE_INTERNAL_HOST, this.env.LOCAL_INFERENCE);
         } catch (err) {
           console.warn(`[local-inference:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+    }
+    if (this.env.AI_PROXY) {
+      const aiProxyHostname = (this.env.AI_PROXY_HOSTNAME || DEFAULT_AI_PROXY_HOSTNAME).trim();
+      if (!surface.container?.interceptOutboundHttps) {
+        console.warn(`[ai-proxy:${identity.sub}] no container interceptOutboundHttps surface on this ctx`);
+      } else if (!surface.exports?.AiProxyGateway) {
+        console.warn(`[ai-proxy:${identity.sub}] AiProxyGateway is not exported by this Worker`);
+      } else {
+        try {
+          await surface.container.interceptOutboundHttps(
+            aiProxyHostname,
+            surface.exports.AiProxyGateway({ props: { sub: identity.sub } }),
+          );
+        } catch (err) {
+          console.warn(`[ai-proxy:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);
         }
       }
     }
@@ -456,6 +476,29 @@ export class AgentSandbox extends Sandbox<Env> {
   // ---------------------------------------------------------------------------
   // Snapshots
   // ---------------------------------------------------------------------------
+
+  /** Provision a new Hermes profile pre-wired to share this user's DevSandbox. */
+  async createProfile(
+    name: string,
+    cwd?: string,
+  ): Promise<{ ok: boolean; profile?: string; path?: string; cwd?: string | null; error?: string }> {
+    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
+      return { ok: false, error: "profile name must be 1-64 alphanumeric, dash, or underscore characters" };
+    }
+    if (cwd !== undefined && (!cwd.startsWith("/workspace") || cwd.includes("..") || /['"\\;\n\r]/.test(cwd))) {
+      return { ok: false, error: "cwd must be /workspace or a subdirectory of /workspace" };
+    }
+    if (!(await this.hasReadyFile())) {
+      return { ok: false, error: "container is not running" };
+    }
+    const cwdArg = cwd ? ` --cwd '${cwd}'` : "";
+    const result = await this.exec(`${AF_STATE} create-profile ${HERMES_HOME} ${name}${cwdArg}`);
+    try {
+      return JSON.parse(result.stdout);
+    } catch {
+      return { ok: false, error: result.stderr || result.stdout || "failed to create profile" };
+    }
+  }
 
   /** Snapshot a hydrated container and seal its secrets. Refuses when not hydrated. */
   async snapshotNow(): Promise<SnapshotResult> {

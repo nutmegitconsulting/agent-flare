@@ -61,6 +61,16 @@ const CREDENTIAL_HEADER_RE = /authorization|api[-_]?key|token|secret|password/i;
 /** A header that carries a credential has to read it from .env: config.yaml is backed up to R2. */
 const ENV_REFERENCE_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
 
+function isAllowedProviderUrl(raw: string): boolean {
+  if (/^https:\/\//.test(raw)) return true;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" && u.hostname.endsWith(".internal") && u.hostname.length > ".internal".length;
+  } catch {
+    return false;
+  }
+}
+
 export function validateProviders(
   data: unknown,
 ): { ok: true; entries: GatewayProviderEntry[] } | { ok: false; error: string } {
@@ -80,8 +90,8 @@ export function validateProviders(
     if (e.mode !== "api_token" && e.mode !== "user_env") {
       return { ok: false, error: `${at}.mode must be "api_token" or "user_env"` };
     }
-    if (typeof e.base_url !== "string" || !/^https:\/\//.test(e.base_url)) {
-      return { ok: false, error: `${at}.base_url must be an https:// URL` };
+    if (typeof e.base_url !== "string" || !isAllowedProviderUrl(e.base_url)) {
+      return { ok: false, error: `${at}.base_url must be an https:// URL or http://*.internal URL` };
     }
     if (typeof e.key_env !== "string" || !ENV_VAR_RE.test(e.key_env)) {
       return { ok: false, error: `${at}.key_env must be a valid env var name` };
