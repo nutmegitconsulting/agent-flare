@@ -336,4 +336,29 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(new URL(seen[1].url).pathname).toBe("/admin/users");
     expect(new URL(seen[1].url).search).toBe("?edit=1");
   });
+
+  it("passes 303 redirects from AI_PROXY through with redirect: manual", async () => {
+    const seen: Request[] = [];
+    const aiProxyFetch = async (req: Request) => {
+      seen.push(req);
+      return new Response(null, {
+        status: 303,
+        headers: { location: "/__af/admin/ai/base?saved=1" },
+      });
+    };
+
+    const res = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/base", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token },
+        body: "gateway_id=gw1",
+      }),
+      makeEnv(undefined, aiProxyFetch, "alice@example.com") as never,
+      {} as never,
+    );
+    expect(res.status).toBe(303);
+    expect(res.headers.get("location")).toBe("/__af/admin/ai/base?saved=1");
+    expect(seen).toHaveLength(1);
+    expect(seen[0].redirect).toBe("manual");
+  });
 });

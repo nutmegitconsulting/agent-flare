@@ -261,6 +261,7 @@ const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string;
     method: c.req.method,
     headers,
     body,
+    redirect: "manual",
   }));
 };
 admin.all("/ai", forwardAiAdmin);
