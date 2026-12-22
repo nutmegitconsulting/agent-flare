@@ -394,6 +394,40 @@ def _profiles_dev_sandbox(home: Path, bound: bool, yaml, cf_dev_sandbox_url: str
 _PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
 
 
+def list_profiles(home: Path) -> dict:
+    """List existing Hermes profiles and whether each is wired to the shared DevSandbox."""
+    from ruamel.yaml import YAML, YAMLError
+
+    yaml = YAML()
+    profiles_dir = home / "profiles"
+    items: list[dict] = []
+    if profiles_dir.is_dir():
+        for entry in sorted(profiles_dir.iterdir()):
+            if not entry.is_dir() or not _PROFILE_NAME_RE.match(entry.name):
+                continue
+            config_path = entry / "config.yaml"
+            config: dict = {}
+            if config_path.is_file():
+                try:
+                    loaded = yaml.load(config_path.read_text(encoding="utf-8"))
+                    if isinstance(loaded, dict):
+                        config = loaded
+                except (OSError, YAMLError, UnicodeDecodeError):
+                    pass
+            plugins = config.get("plugins") if isinstance(config.get("plugins"), dict) else {}
+            enabled = plugins.get("enabled") if isinstance(plugins.get("enabled"), list) else []
+            terminal = config.get("terminal") if isinstance(config.get("terminal"), dict) else {}
+            backend = terminal.get("backend") if isinstance(terminal.get("backend"), str) else None
+            cwd = terminal.get("cwd") if isinstance(terminal.get("cwd"), str) else None
+            items.append({
+                "name": entry.name,
+                "sandbox_enabled": DEV_SANDBOX_PLUGIN in enabled and backend == DEV_SANDBOX_BACKEND,
+                "backend": backend,
+                "cwd": cwd,
+            })
+    return {"ok": True, "profiles": items}
+
+
 def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
     """Create or update ~/.hermes/profiles/<name>/ pre-wired for the user's shared DevSandbox."""
     if not _PROFILE_NAME_RE.match(name):
@@ -404,7 +438,7 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
             raise ValueError("cwd must be /workspace or a subdirectory of /workspace")
         cwd = norm
 
-    from ruamel.yaml import YAML
+    from ruamel.yaml import YAML, YAMLError
     yaml = YAML()
     yaml.preserve_quotes = True
 
@@ -416,6 +450,18 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
         loaded = yaml.load(config_path.read_text(encoding="utf-8"))
         if isinstance(loaded, dict):
             config = loaded
+
+    # Inherit model & custom_providers from root config.yaml as defaults so new profiles work immediately.
+    root_config_path = home / "config.yaml"
+    if root_config_path.is_file():
+        try:
+            root_cfg = yaml.load(root_config_path.read_text(encoding="utf-8"))
+            if isinstance(root_cfg, dict):
+                inherited = {k: root_cfg[k] for k in ("model", "custom_providers") if k in root_cfg}
+                if inherited:
+                    _fill_defaults(config, inherited)
+        except (OSError, YAMLError, UnicodeDecodeError):
+            pass
 
     _dev_sandbox(config, True)
     if cwd is not None:
@@ -430,8 +476,15 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
     yaml.dump(_block_style(config), buffer)
     _write(config_path, buffer.getvalue().encode())
 
-    root_url = _env_values(home / ".env").get("CF_DEV_SANDBOX_URL") or "http://cfsandbox.internal"
-    _update_env(profile_dir / ".env", {"CF_DEV_SANDBOX_URL": root_url})
+    root_env = _env_values(home / ".env")
+    prof_env = _env_values(profile_dir / ".env")
+    env_updates: dict[str, str] = {
+        "CF_DEV_SANDBOX_URL": root_env.get("CF_DEV_SANDBOX_URL") or "http://cfsandbox.internal",
+    }
+    for key in ("OPENAI_BASE_URL", "OPENAI_API_KEY"):
+        if key in root_env and key not in prof_env:
+            env_updates[key] = root_env[key]
+    _update_env(profile_dir / ".env", env_updates)
     return {"ok": True, "profile": name, "path": str(profile_dir), "cwd": cwd}
 
 
@@ -665,6 +718,9 @@ def main(argv: list[str]) -> int:
         return 0 if result["ok"] else 1
     if command == "apply" and len(argv) == 4:
         print(json.dumps(apply(Path(argv[2]), Path(argv[3]))))
+        return 0
+    if command == "list-profiles" and len(argv) == 3:
+        print(json.dumps(list_profiles(Path(argv[2]))))
         return 0
     if command == "create-profile" and len(argv) >= 4:
         home_arg = Path(argv[2])

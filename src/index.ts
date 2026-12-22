@@ -121,6 +121,11 @@ app.post("/__af/stop", async (c) => {
   return c.json({ status: "stopped" });
 });
 
+app.get("/__af/profiles", async (c) => {
+  const result = await sandboxFor(c.env, c.get("identity").sub).listProfiles();
+  return c.json(result, result.ok ? 200 : 503);
+});
+
 app.post("/__af/profiles", async (c) => {
   const body = await c.req.json<{ name?: unknown; cwd?: unknown }>().catch(() => null);
   if (!body || typeof body.name !== "string") {
