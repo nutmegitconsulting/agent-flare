@@ -97,6 +97,9 @@ describe("providers", () => {
     expect(validateProviders([entry, entry]).ok).toBe(false);
     expect(validateProviders([{ ...entry, gateway_id: undefined }]).ok).toBe(false);
   });
+  it("accepts legacy model metadata like context_length and name", () => {
+    expect(validateProviders([{ ...entry, models: { m1: { context_length: 128000, name: "Legacy Display Name!" } } }]).ok).toBe(true);
+  });
   it("renders the credential into env and the selection only", () => {
     const parsed = validateProviders([entry]);
     if (!parsed.ok) throw new Error(parsed.error);

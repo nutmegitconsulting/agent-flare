@@ -90,4 +90,15 @@ describe("verifyAccessJwt", () => {
     const b = await verifyAccessJwt(await sign({ ...good(), sub: "b", email: "sam@two.com" }), config());
     expect(a.sub).not.toBe(b.sub);
   });
+
+  it("supports comma-separated ACCESS_AUD_TAG values", async () => {
+    const multi = { teamDomain: TEAM, audience: "aud-1, aud-2 , aud-3", jwksJson: jwks };
+    const id1 = await verifyAccessJwt(await sign({ ...good(), aud: ["aud-1"] }), multi);
+    const id2 = await verifyAccessJwt(await sign({ ...good(), aud: ["aud-2"] }), multi);
+    expect(id1.sub).toBe("user-1");
+    expect(id2.sub).toBe("user-1");
+    await expect(verifyAccessJwt(await sign({ ...good(), aud: ["aud-other"] }), multi)).rejects.toThrow("audience");
+    await expect(verifyAccessJwt(await sign(good()), { teamDomain: TEAM, audience: " , ", jwksJson: jwks }))
+      .rejects.toThrow("configured");
+  });
 });

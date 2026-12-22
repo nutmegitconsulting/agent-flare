@@ -14,15 +14,16 @@ import { Hono } from "hono";
 import { AccessError, verifyAccessJwt, type AccessIdentity } from "./access";
 import { adminScreens } from "./admin";
 import type { Env } from "./env";
+import { sandboxKeyFor } from "./gateway";
 import { parseLeaseHours } from "./lease";
-import { capacityPage, parkedPage, startingPage } from "./pages";
+import { capacityPage, codeParkedPage, codeStartingPage, launcherPage, parkedPage, startingPage } from "./pages";
 import { getIndex } from "./persistence";
 import { AgentSandbox, HermesSandbox, WEBAPP_PORT, type ReadyState } from "./sandbox";
 import { putSealed, prefillKey } from "./secrets";
 import { forbiddenTestSettings } from "./test-settings";
 
 export { AgentSandbox, HermesSandbox } from "./sandbox";
-export { SandboxGateway } from "./gateway";
+export { SandboxGateway, AiProxyGateway } from "./gateway";
 
 type Vars = { identity: AccessIdentity; jwt: string };
 const app = new Hono<{ Bindings: Env; Variables: Vars }>();
@@ -120,6 +121,80 @@ app.post("/__af/stop", async (c) => {
   return c.json({ status: "stopped" });
 });
 
+app.get("/__af/profiles", async (c) => {
+  const result = await sandboxFor(c.env, c.get("identity").sub).listProfiles();
+  return c.json(result, result.ok ? 200 : 503);
+});
+
+app.post("/__af/profiles", async (c) => {
+  const body = await c.req.json<{ name?: unknown; cwd?: unknown }>().catch(() => null);
+  if (!body || typeof body.name !== "string") {
+    return c.json({ ok: false, error: "name is required" }, 400);
+  }
+  if (body.cwd !== undefined && typeof body.cwd !== "string") {
+    return c.json({ ok: false, error: "cwd must be a string" }, 400);
+  }
+  const result = await sandboxFor(c.env, c.get("identity").sub).createProfile(body.name, body.cwd);
+  return c.json(result, result.ok ? 200 : 400);
+});
+
+// ---------------------------------------------------------------------------
+// VS Code (DEV_SANDBOX) control & launcher routes (all under /__af/* WAF rule)
+// ---------------------------------------------------------------------------
+
+async function forwardDevSandbox(env: Env, sub: string, path: string, request: Request): Promise<Response> {
+  if (!env.DEV_SANDBOX) {
+    return Response.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, { status: 503 });
+  }
+  const proxied = forProxy(request);
+  const headers = new Headers(proxied.headers);
+  headers.delete("authorization");
+  headers.delete("cf-access-client-id");
+  headers.delete("cf-access-client-secret");
+  headers.set("X-Sandbox-Key", sandboxKeyFor(sub));
+  const body = proxied.method === "GET" || proxied.method === "HEAD" ? undefined : await proxied.arrayBuffer();
+  return env.DEV_SANDBOX.fetch(new Request(`https://dev-sandbox.internal${path}`, {
+    method: request.method,
+    headers,
+    body,
+  }));
+}
+
+app.get("/__af/code/status", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/status", c.req.raw));
+
+app.post("/__af/code/wake", async (c) => {
+  const res = await forwardDevSandbox(c.env, c.get("identity").sub, "/code/wake", c.req.raw);
+  if ((c.req.header("accept") ?? "").includes("text/html") && res.ok) {
+    return c.redirect("/", 303);
+  }
+  return res;
+});
+
+app.post("/__af/code/stop", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/stop", c.req.raw));
+app.get("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/lease", c.req.raw));
+app.post("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/lease", c.req.raw));
+app.post("/__af/code/activity", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/activity", c.req.raw));
+
+app.get("/__af/launch", (c) => {
+  const url = new URL(c.req.url);
+  const codeHost = c.env.CODE_HOSTNAME ?? "";
+  const hermesHost = url.hostname === codeHost ? "" : url.host;
+  return c.html(launcherPage(c.get("identity").email, hermesHost, codeHost));
+});
+
+app.get("/__af/launcher/status", async (c) => {
+  const { sub, email } = c.get("identity");
+  const [hermes, code] = await Promise.all([
+    sandboxFor(c.env, sub).leaseStatus().catch(() => null),
+    c.env.DEV_SANDBOX
+      ? forwardDevSandbox(c.env, sub, "/status", new Request("https://dev-sandbox.internal/status"))
+          .then(async (r) => (r.ok ? await r.json() : { available: false, status: r.status }))
+          .catch(() => ({ available: false }))
+      : Promise.resolve({ available: false }),
+  ]);
+  return c.json({ email, hermes, code }, 200, { "cache-control": "no-store" });
+});
+
 // ---------------------------------------------------------------------------
 // Admin
 // ---------------------------------------------------------------------------
@@ -170,6 +245,32 @@ admin.put("/prefill/:email", async (c) => {
   await putSealed(c.env.CREDENTIALS_KV, c.env.MASTER_KEY, prefillKey(c.req.param("email")), body);
   return c.json({ ok: true, keys: Object.keys(body) });
 });
+
+const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string; raw: Request } }) => {
+  if (!c.env.AI_PROXY) {
+    return new Response("AI proxy is not configured (no AI_PROXY binding)", { status: 503 });
+  }
+  const url = new URL(c.req.url);
+  const rest = url.pathname.replace(/^\/__af\/admin\/ai/, "") || "/";
+  const targetPath = rest === "/" ? "/admin" : `/admin${rest}`;
+  const headers = new Headers(c.req.raw.headers);
+  headers.delete("cf-access-jwt-assertion");
+  headers.delete("cf-access-authenticated-user-email");
+  headers.delete("cf-access-token");
+  headers.delete("authorization");
+  headers.delete("cookie");
+  headers.set("X-AF-Admin", "1");
+  headers.set("X-AF-Admin-Prefix", "/__af/admin/ai");
+  const body = c.req.method === "GET" || c.req.method === "HEAD" ? undefined : await c.req.raw.arrayBuffer();
+  return c.env.AI_PROXY.fetch(new Request(`https://ai-proxy.internal${targetPath}${url.search}`, {
+    method: c.req.method,
+    headers,
+    body,
+    redirect: "manual",
+  }));
+};
+admin.all("/ai", forwardAiAdmin);
+admin.all("/ai/*", forwardAiAdmin);
 
 adminScreens(admin, (env, sub) => sandboxFor(env, sub), (bucket) => activeUsers(bucket));
 app.route("/__af/admin", admin);
@@ -240,9 +341,38 @@ function forProxy(request: Request): Request {
 
 app.all("*", async (c) => {
   const identity = c.get("identity");
+  const url = new URL(c.req.url);
+
+  if (c.env.CODE_HOSTNAME && url.hostname === c.env.CODE_HOSTNAME) {
+    if (!c.env.DEV_SANDBOX) {
+      return c.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, 503);
+    }
+    const documentLoad = isDocumentLoad(c.req.raw);
+    const proxied = forProxy(c.req.raw);
+    const headers = new Headers(proxied.headers);
+    headers.set("X-Sandbox-Key", sandboxKeyFor(identity.sub));
+    headers.set("X-Sandbox-Surface", "code");
+    headers.set("X-Sandbox-May-Start", documentLoad ? "1" : "0");
+    const res = await c.env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
+    if (res.status === 503 && documentLoad) {
+      const body = await res.clone().json<{ state?: string; step?: string }>().catch(() => null);
+      if (body?.state === "parked") {
+        return new Response(codeParkedPage(), {
+          status: 503,
+          headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
+        });
+      }
+      return new Response(codeStartingPage(body?.step), {
+        status: 503,
+        headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "2" },
+      });
+    }
+    return res;
+  }
+
   const sandbox = sandboxFor(c.env, identity.sub);
   // Only a page load starts a container. An open tab's API calls and socket retries can't.
-  const status = await sandbox.ensureReady(identity, new URL(c.req.url).origin, c.get("jwt"), isDocumentLoad(c.req.raw));
+  const status = await sandbox.ensureReady(identity, url.origin, c.get("jwt"), isDocumentLoad(c.req.raw));
   if (status.state !== "ready") return notReady(c.req.raw, status);
 
   const request = forProxy(c.req.raw);
