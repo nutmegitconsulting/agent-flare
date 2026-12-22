@@ -77,16 +77,3 @@ If you leave that shell alone for 10 minutes with nothing else running, the sand
 ## Picking a model
 
 Tap the small arrow in the box where you type. You'll see a list of models. Tap one to use it.
-
-![The model list](images/models.png)
-
-The names in this picture are examples, and it shows older marks. The mark at the start of a name shows what the model costs:
-
-| Mark | Cost |
-|---|---|
-| `..$` | Low |
-| `.$$` | Medium |
-| `$$$` | High |
-| `*$$$` | Far above the rest |
-
-No mark means it hasn't been scored. These are guides only: you can use any model on your list.

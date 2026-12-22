@@ -60,7 +60,8 @@ async function loadKeys(config: AccessConfig, issuer: string, refresh: boolean):
 export async function verifyAccessJwt(token: string, config: AccessConfig): Promise<AccessIdentity> {
   const parts = token.split(".");
   if (parts.length !== 3) throw new AccessError("malformed token");
-  if (!config.teamDomain || !config.audience) {
+  const allowedAudiences = (config.audience ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+  if (!config.teamDomain || allowedAudiences.length === 0) {
     throw new AccessError("ACCESS_TEAM_DOMAIN and ACCESS_AUD_TAG must be configured");
   }
   const issuer = `https://${config.teamDomain.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
@@ -98,7 +99,9 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   // Claims are only meaningful once the signature holds.
   if (claims.iss !== issuer) throw new AccessError("wrong issuer");
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audiences.includes(config.audience)) throw new AccessError("wrong audience");
+  if (!audiences.some((a) => typeof a === "string" && allowedAudiences.includes(a))) {
+    throw new AccessError("wrong audience");
+  }
   const now = Math.floor((config.now ?? Date.now)() / 1000);
   if (typeof claims.exp !== "number" || claims.exp + CLOCK_SKEW_SECONDS < now) throw new AccessError("expired");
   if (typeof claims.nbf === "number" && claims.nbf - CLOCK_SKEW_SECONDS > now) throw new AccessError("not yet valid");

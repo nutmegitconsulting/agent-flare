@@ -115,7 +115,13 @@ export async function restoreNewest(
     assertCurrent();
     const check = await sandbox.exec(`${AF_STATE} verify ${RESTORE_DIR}`);
     if (check.exitCode === 1) {
-      console.error(`[restore:${sub}] ${entry.id} failed verification: ${check.stdout}`);
+      const stdout = (check.stdout ?? "").trim();
+      const stderr = (check.stderr ?? "").trim();
+      if (!stdout && stderr) {
+        throw new Error(`verify crashed (exit 1): ${stderr.slice(0, 300)}`);
+      }
+      const detail = [stdout, stderr].filter(Boolean).join(" | ");
+      console.error(`[restore:${sub}] ${entry.id} failed verification: ${detail}`);
       anyCorrupt = true;
       skipped.push(entry.id);
       continue;

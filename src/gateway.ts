@@ -14,6 +14,8 @@ import type { Env } from "./env";
 
 /** Fake hostname the container plugin targets. Must match the intercept in hydrate(). */
 export const DEV_SANDBOX_INTERNAL_HOST = "cfsandbox.internal";
+export const AI_PROXY_INTERNAL_HOST = "ai.internal";
+export const DEFAULT_AI_PROXY_HOSTNAME = "cf-aig-proxy.dev";
 
 const KEY_RE = /[^a-z0-9_-]/g;
 
@@ -54,6 +56,31 @@ export class SandboxGateway extends WorkerEntrypoint<Env> {
     // sends a streaming body. The `sandbox` command's shell is a WebSocket upgrade (GET /pty): it
     // has no body, and the binding's 101 response goes back as it is.
     const body = request.method === "GET" ? undefined : await request.arrayBuffer();
+    return binding.fetch(new Request(request, { headers, body }));
+  }
+}
+
+export class AiProxyGateway extends WorkerEntrypoint<Env> {
+  async fetch(request: Request): Promise<Response> {
+    const binding = this.env.AI_PROXY;
+    if (!binding) {
+      return json({ error: "AI proxy feature is off (no AI_PROXY binding)" }, 503);
+    }
+    const props = (this.ctx as unknown as { props?: { sub?: string } }).props;
+    const sub = props?.sub;
+    if (!sub) {
+      return json({ error: "gateway started without an identity" }, 500);
+    }
+
+    // Identity and surface are stamped here and never taken from the container.
+    const headers = new Headers(request.headers);
+    headers.set("X-AF-User", sub);
+    headers.set("X-AF-Surface", "hermes");
+    headers.delete("Authorization");
+    headers.delete("CF-Access-Client-Id");
+    headers.delete("CF-Access-Client-Secret");
+
+    const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
     return binding.fetch(new Request(request, { headers, body }));
   }
 }

@@ -84,6 +84,9 @@ jobs:
           AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
           AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
           AF_DEV_SANDBOX_WORKER: ${{ secrets.AF_DEV_SANDBOX_WORKER }}
+          AF_CODE_HOSTNAME: ${{ secrets.AF_CODE_HOSTNAME }}
+          AF_AI_PROXY_WORKER: ${{ secrets.AF_AI_PROXY_WORKER }}
+          AF_AI_PROXY_HOSTNAME: ${{ secrets.AF_AI_PROXY_HOSTNAME }}
           AF_FORGOTTEN_TAB_CAP_HOURS: ${{ secrets.AF_FORGOTTEN_TAB_CAP_HOURS }}
           AF_SNAPSHOT_CRON: ${{ secrets.AF_SNAPSHOT_CRON }}
           AF_TEMPLATE_SECRETS: ${{ secrets.AF_TEMPLATE_SECRETS }}

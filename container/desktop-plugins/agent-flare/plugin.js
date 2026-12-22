@@ -3,7 +3,9 @@
 // Any failure means no chip, and Hermes carries on.
 import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
-import { host } from '@hermes/plugin-sdk'
+import * as pluginSdk from '@hermes/plugin-sdk'
+
+const { host, ROUTES_AREA, SIDEBAR_NAV_AREA } = pluginSdk
 
 const POLL_MS = 60_000
 const REPORT_MS = 60_000
@@ -168,10 +170,360 @@ function Control() {
   })
 }
 
+const CARD = {
+  background: 'var(--ui-sidebar-surface-background, rgba(128,128,128,.08))',
+  border: '1px solid rgba(128,128,128,.25)',
+  borderRadius: 10,
+  padding: 18,
+  marginBottom: 16
+}
+
+const INPUT = {
+  background: 'var(--ui-surface-background, rgba(0,0,0,.15))',
+  border: '1px solid rgba(128,128,128,.35)',
+  borderRadius: 6,
+  color: 'var(--ui-text-primary, inherit)',
+  font: 'inherit',
+  fontSize: 13,
+  padding: '8px 10px',
+  width: '100%',
+  boxSizing: 'border-box'
+}
+
+const BTN_PRIMARY = {
+  background: '#f6821f',
+  border: 0,
+  borderRadius: 6,
+  color: '#fff',
+  cursor: 'pointer',
+  font: 'inherit',
+  fontSize: 13,
+  fontWeight: 600,
+  padding: '8px 14px'
+}
+
+const BTN_SECONDARY = {
+  background: 'transparent',
+  border: '1px solid rgba(128,128,128,.4)',
+  borderRadius: 6,
+  color: 'var(--ui-text-primary, inherit)',
+  cursor: 'pointer',
+  font: 'inherit',
+  fontSize: 12,
+  padding: '5px 10px'
+}
+
+function ProfilesPage() {
+  const [profiles, setProfiles] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [name, setName] = useState('')
+  const [cwd, setCwd] = useState('/workspace')
+  const [cwdTouched, setCwdTouched] = useState(false)
+  const [submitting, setSubmitting] = useState(false)
+  const [wiring, setWiring] = useState('')
+  const [error, setError] = useState('')
+  const [notice, setNotice] = useState('')
+
+  const loadProfiles = async () => {
+    setLoading(true)
+    try {
+      const res = await fetch('/__af/profiles', { cache: 'no-store' })
+      const data = await res.json().catch(() => null)
+      if (res.ok && data && Array.isArray(data.profiles)) {
+        setProfiles(data.profiles)
+      } else {
+        setError((data && data.error) || 'Could not load profiles.')
+      }
+    } catch {
+      setError('Could not load profiles.')
+    } finally {
+      setLoading(false)
+    }
+  }
+
+  useEffect(() => {
+    loadProfiles()
+  }, [])
+
+  const onNameChange = e => {
+    const next = e.target.value
+    setName(next)
+    if (!cwdTouched) {
+      const clean = next.trim()
+      setCwd(clean ? `/workspace/${clean}` : '/workspace')
+    }
+  }
+
+  const onSubmit = async e => {
+    e.preventDefault()
+    setError('')
+    setNotice('')
+    const trimmedName = name.trim()
+    const trimmedCwd = cwd.trim()
+    if (!trimmedName) {
+      setError('Enter a profile name (letters, numbers, dashes, or underscores).')
+      return
+    }
+    setSubmitting(true)
+    try {
+      const res = await fetch('/__af/profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          name: trimmedName,
+          ...(trimmedCwd ? { cwd: trimmedCwd } : {})
+        })
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !data.ok) {
+        setError((data && data.error) || `Failed to create profile (${res.status}).`)
+        return
+      }
+      setNotice(`Profile "${trimmedName}" is ready and wired to your shared dev sandbox. Reload Hermes to switch to it.`)
+      setName('')
+      setCwd('/workspace')
+      setCwdTouched(false)
+      await loadProfiles()
+    } catch {
+      setError('Request failed. Check that your container is awake.')
+    } finally {
+      setSubmitting(false)
+    }
+  }
+
+  const wireExisting = async profileName => {
+    setError('')
+    setNotice('')
+    setWiring(profileName)
+    try {
+      const res = await fetch('/__af/profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name: profileName })
+      })
+      const data = await res.json().catch(() => null)
+      if (!res.ok || !data || !data.ok) {
+        setError((data && data.error) || `Failed to wire "${profileName}".`)
+        return
+      }
+      setNotice(`Profile "${profileName}" is now wired to your shared dev sandbox.`)
+      await loadProfiles()
+    } catch {
+      setError(`Could not wire "${profileName}".`)
+    } finally {
+      setWiring('')
+    }
+  }
+
+  return jsxs('div', {
+    style: {
+      color: 'var(--ui-text-primary, inherit)',
+      height: '100%',
+      overflowY: 'auto',
+      padding: '28px 32px',
+      boxSizing: 'border-box'
+    },
+    children: [
+      jsxs('div', {
+        style: { maxWidth: 680, margin: '0 auto' },
+        children: [
+          jsx('h1', {
+            children: 'Sandbox Profiles',
+            style: { fontSize: 20, fontWeight: 600, margin: '0 0 6px' }
+          }),
+          jsx('p', {
+            children:
+              'Create a Hermes profile pre-wired to your shared dev sandbox and default AI proxy providers.',
+            style: { fontSize: 13, margin: '0 0 20px', opacity: 0.75 }
+          }),
+          error &&
+            jsx('div', {
+              children: error,
+              style: {
+                background: 'rgba(239,68,68,.12)',
+                border: '1px solid rgba(239,68,68,.4)',
+                borderRadius: 8,
+                color: RED,
+                fontSize: 13,
+                marginBottom: 16,
+                padding: '10px 12px'
+              }
+            }),
+          notice &&
+            jsxs('div', {
+              style: {
+                alignItems: 'center',
+                background: 'rgba(34,197,94,.12)',
+                border: '1px solid rgba(34,197,94,.4)',
+                borderRadius: 8,
+                display: 'flex',
+                fontSize: 13,
+                gap: 12,
+                justifyContent: 'space-between',
+                marginBottom: 16,
+                padding: '10px 12px'
+              },
+              children: [
+                jsx('span', { children: notice }),
+                jsx('button', {
+                  children: 'Reload Hermes',
+                  onClick: () => location.reload(),
+                  style: BTN_SECONDARY,
+                  type: 'button'
+                })
+              ]
+            }),
+          jsxs('form', {
+            onSubmit,
+            style: CARD,
+            children: [
+              jsx('h2', {
+                children: 'New Sandbox Profile',
+                style: { fontSize: 15, fontWeight: 600, margin: '0 0 14px' }
+              }),
+              jsxs('div', {
+                style: { marginBottom: 12 },
+                children: [
+                  jsx('label', {
+                    children: 'Profile name',
+                    htmlFor: 'af-profile-name',
+                    style: { display: 'block', fontSize: 12, marginBottom: 4, opacity: 0.85 }
+                  }),
+                  jsx('input', {
+                    autoComplete: 'off',
+                    id: 'af-profile-name',
+                    onChange: onNameChange,
+                    placeholder: 'e.g. client-api',
+                    style: INPUT,
+                    type: 'text',
+                    value: name
+                  })
+                ]
+              }),
+              jsxs('div', {
+                style: { marginBottom: 16 },
+                children: [
+                  jsx('label', {
+                    children: 'Workspace folder (optional, under /workspace)',
+                    htmlFor: 'af-profile-cwd',
+                    style: { display: 'block', fontSize: 12, marginBottom: 4, opacity: 0.85 }
+                  }),
+                  jsx('input', {
+                    autoComplete: 'off',
+                    id: 'af-profile-cwd',
+                    onChange: e => {
+                      setCwdTouched(true)
+                      setCwd(e.target.value)
+                    },
+                    placeholder: '/workspace',
+                    style: INPUT,
+                    type: 'text',
+                    value: cwd
+                  })
+                ]
+              }),
+              jsx('button', {
+                children: submitting ? 'Creating…' : 'Create Profile',
+                disabled: submitting,
+                style: { ...BTN_PRIMARY, opacity: submitting ? 0.65 : 1 },
+                type: 'submit'
+              })
+            ]
+          }),
+          jsxs('div', {
+            style: CARD,
+            children: [
+              jsxs('div', {
+                style: { alignItems: 'center', display: 'flex', justifyContent: 'space-between', marginBottom: 12 },
+                children: [
+                  jsx('h2', {
+                    children: 'Existing Profiles',
+                    style: { fontSize: 15, fontWeight: 600, margin: 0 }
+                  }),
+                  jsx('button', {
+                    children: 'Refresh',
+                    onClick: loadProfiles,
+                    style: BTN_SECONDARY,
+                    type: 'button'
+                  })
+                ]
+              }),
+              loading
+                ? jsx('div', { children: 'Loading…', style: { fontSize: 13, opacity: 0.7 } })
+                : profiles.length === 0
+                  ? jsx('div', {
+                      children: 'No extra profiles yet (only the default profile exists).',
+                      style: { fontSize: 13, opacity: 0.7 }
+                    })
+                  : jsx('div', {
+                      style: { display: 'flex', flexDirection: 'column', gap: 8 },
+                      children: profiles.map(p =>
+                        jsxs(
+                          'div',
+                          {
+                            style: {
+                              alignItems: 'center',
+                              border: '1px solid rgba(128,128,128,.2)',
+                              borderRadius: 8,
+                              display: 'flex',
+                              gap: 12,
+                              justifyContent: 'space-between',
+                              padding: '10px 12px'
+                            },
+                            children: [
+                              jsxs('div', {
+                                children: [
+                                  jsx('div', { children: p.name, style: { fontSize: 14, fontWeight: 600 } }),
+                                  jsx('div', {
+                                    children: p.cwd || '/workspace',
+                                    style: { fontFamily: 'monospace', fontSize: 12, opacity: 0.7 }
+                                  })
+                                ]
+                              }),
+                              p.sandbox_enabled
+                                ? jsx('span', {
+                                    children: '● Sandbox ready',
+                                    style: { color: GREEN, fontSize: 12, fontWeight: 500 }
+                                  })
+                                : jsx('button', {
+                                    children: wiring === p.name ? 'Wiring…' : 'Wire to Sandbox',
+                                    disabled: wiring === p.name,
+                                    onClick: () => wireExisting(p.name),
+                                    style: BTN_SECONDARY,
+                                    type: 'button'
+                                  })
+                            ]
+                          },
+                          p.name
+                        )
+                      )
+                    })
+            ]
+          })
+        ]
+      })
+    ]
+  })
+}
+
 export default {
   id: 'agent-flare',
   name: 'Agent Flare',
   register(ctx) {
     ctx.register({ area: 'statusBar.right', id: 'container', order: -100, render: () => jsx(Control, {}) })
+    if (SIDEBAR_NAV_AREA && ROUTES_AREA) {
+      ctx.register({
+        area: ROUTES_AREA,
+        id: 'profiles-page',
+        data: { path: '/af-profiles' },
+        render: () => jsx(ProfilesPage, {})
+      })
+      ctx.register({
+        area: SIDEBAR_NAV_AREA,
+        id: 'profiles-nav',
+        order: 60,
+        data: { codicon: 'layers', label: 'Sandbox Profiles', path: '/af-profiles' }
+      })
+    }
   }
 }
