@@ -57,7 +57,16 @@ if (statusBefore.parked || !statusBefore.code_running) {
 }
 
 const browser = await playwright.chromium.launch({ headless: true });
-const context = await browser.newContext({ extraHTTPHeaders: authHeaders });
+const context = await browser.newContext({ extraHTTPHeaders: authHeaders, viewport: { width: 1440, height: 900 } });
+// Keep extraHTTPHeaders for wss:// upgrades on the dev host, but strip Access
+// service-token headers from third-party origins (open-vsx.org, etc.) so they
+// are never leaked and never fail CORS preflight.
+await context.route((url) => url.hostname !== host, (route) => {
+  const headers = { ...route.request().headers() };
+  delete headers["cf-access-client-id"];
+  delete headers["cf-access-client-secret"];
+  route.continue({ headers });
+});
 const page = await context.newPage();
 
 const errors = [];
@@ -76,17 +85,14 @@ page.on("console", (msg) => {
 try {
   await page.goto(`https://${host}/?folder=/workspace`, { waitUntil: "domcontentloaded", timeout: 120_000 });
 
-  // 1. Wait for code-server workbench to load and verify Dark theme.
-  const workbench = page.locator(".monaco-workbench").first();
+  // 1. Wait for code-server workbench to load and apply Dark Modern theme from User/settings.json.
+  const workbench = page.locator(".monaco-workbench.vs-dark").first();
   await workbench.waitFor({ state: "visible", timeout: 90_000 });
-  const wbInfo = await workbench.evaluate((el) => {
-    const bg = getComputedStyle(el).backgroundColor;
-    return { className: el.className, backgroundColor: bg };
-  });
-  console.log("workbench:", JSON.stringify(wbInfo));
-  if (!wbInfo.className.includes("vs-dark")) {
-    throw new Error(`Expected dark theme (vs-dark class on .monaco-workbench), got: ${wbInfo.className}`);
-  }
+  const wbInfo = await workbench.evaluate((el) => ({
+    className: el.className,
+    backgroundColor: getComputedStyle(el).backgroundColor,
+  }));
+  console.log("workbench (dark theme):", JSON.stringify(wbInfo));
 
   // 2. Verify no Workspace Trust modal is blocking /workspace.
   const trustDialogCount = await page.locator(".dialog-box", { hasText: /Do you trust the authors/i }).count();
@@ -101,11 +107,21 @@ try {
   const chipText = (await chip.textContent())?.trim() || "";
   console.log("status bar chip:", chipText);
 
-  // 4. Click the chip and verify the QuickPick menu opens with expected actions.
+  // 4. Verify the Chat pane is NOT showing the remote-Copilot BYOK disabled warning.
+  await page.waitForTimeout(3000);
+  const remoteByokWarnCount = await page.locator("body", { hasText: /BYOK\) models aren't available in this remote Copilot session/i }).count();
+  if (remoteByokWarnCount > 0) {
+    errors.push("Chat pane shows remote Copilot BYOK disabled warning (local agent harness not active)");
+  } else {
+    console.log("chat harness: no remote BYOK warning");
+  }
+
+  // 5. Click the chip and verify the QuickPick menu rows.
   await chip.click();
   const quickInput = page.locator(".quick-input-widget");
   await quickInput.waitFor({ state: "visible", timeout: 10_000 });
-  const menuText = (await quickInput.textContent()) || "";
+  const rows = await quickInput.locator(".monaco-list-row").allTextContents();
+  const menuText = rows.join(" | ");
   for (const expectedItem of ["Keep awake 1h", "Refresh AI Models", "Save & Stop"]) {
     if (!menuText.includes(expectedItem)) {
       throw new Error(`QuickPick missing expected item "${expectedItem}": ${menuText.slice(0, 400)}`);
@@ -113,35 +129,26 @@ try {
   }
   console.log("QuickPick menu verified (Keep awake 1h + Refresh AI Models + Save & Stop)");
 
-  // Trigger "Refresh AI Models" and wait briefly for toast/completion.
+  // Trigger "Refresh AI Models" and verify sync toast.
   await quickInput.locator(".monaco-list-row", { hasText: "Refresh AI Models" }).first().click();
-  await page.waitForTimeout(3000);
-  const notifsAfterRefresh = await page.locator(".notification-list-item").allTextContents();
-  console.log("notifications after Refresh AI Models:", JSON.stringify(notifsAfterRefresh));
+  const syncToast = page.locator(".notification-list-item", { hasText: /AI models synced/i }).first();
+  await syncToast.waitFor({ state: "visible", timeout: 15_000 });
+  console.log("sync toast:", (await syncToast.textContent())?.trim());
 
-  // 5. Check for Google Antigravity extension icon in Activity Bar.
+  // 6. Verify Google Antigravity extension icon in Activity Bar.
   const antigravityIcon = page.locator('.activitybar [aria-label*="Antigravity" i], .composite-bar [aria-label*="Antigravity" i]').first();
-  const antigravityVisible = await antigravityIcon.isVisible().catch(() => false);
+  await antigravityIcon.waitFor({ state: "visible", timeout: 30_000 });
   const activityLabels = await page.locator(".activitybar .action-label").evaluateAll((els) =>
     els.map((e) => e.getAttribute("aria-label") || e.textContent || "").filter(Boolean),
   );
   console.log("activity bar items:", JSON.stringify(activityLabels));
-  console.log("antigravity activity bar visible:", antigravityVisible);
-  if (!antigravityVisible) {
-    // Wait a moment in case extension activation is finishing.
-    await antigravityIcon.waitFor({ state: "visible", timeout: 20_000 }).catch(() => {});
-    const retryVisible = await antigravityIcon.isVisible().catch(() => false);
-    if (!retryVisible) {
-      errors.push(`Google Antigravity activity bar icon not visible (items: ${activityLabels.join(", ")})`);
-    }
-  }
 
-  // 6. Verify native VS Code Chat / Language Models command is available.
+  // 7. Verify native VS Code Chat / Language Models UI lists synced custom endpoint models.
   await page.keyboard.press("F1");
   await quickInput.waitFor({ state: "visible", timeout: 10_000 });
   const cmdInput = quickInput.locator("input.input");
-  await cmdInput.fill("Chat: Manage Language Models");
-  await page.waitForTimeout(1000);
+  await cmdInput.fill(">Chat: Manage Language Models");
+  await page.waitForTimeout(800);
   const manageLmRows = await quickInput.locator(".monaco-list-row").allTextContents();
   console.log("command palette (Chat: Manage Language Models):", JSON.stringify(manageLmRows.slice(0, 5)));
   const hasManageLm = manageLmRows.some((t) => /Manage Language Models/i.test(t));
@@ -149,12 +156,16 @@ try {
     errors.push(`Command "Chat: Manage Language Models" not found in Command Palette`);
   } else {
     await page.keyboard.press("Enter");
-    await page.waitForTimeout(3000);
-    const lmViewText = await page.locator(".editor-container").first().textContent().catch(() => "");
-    console.log("language models view snippet:", (lmViewText || "").trim().slice(0, 400));
+    const cfGroupRow = page.locator(".monaco-list-row", { hasText: "Cloudflare AI Gateway" }).first();
+    await cfGroupRow.waitFor({ state: "visible", timeout: 15_000 });
+    await page.waitForTimeout(500);
+    const allLmRows = await page.locator(".monaco-list-row").allTextContents();
+    console.log("language models rows:", JSON.stringify(allLmRows));
+    const hasInternal = allLmRows.some((t) => t.includes("Internal AI"));
+    console.log("Internal AI group visible:", hasInternal);
   }
 
-  // 7. Verify no critical VS Code error notification appeared.
+  // 8. Verify no critical VS Code error notification appeared.
   const notifications = await page.locator(".notification-list-item").allTextContents();
   const badNotifs = notifications.filter((t) => /afSandboxTtl|not found|failed|cannot activate/i.test(t));
   if (badNotifs.length) {
