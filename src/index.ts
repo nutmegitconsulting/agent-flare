@@ -13,6 +13,7 @@ import { getSandbox } from "@cloudflare/sandbox";
 import { Hono } from "hono";
 import { AccessError, verifyAccessJwt, type AccessIdentity } from "./access";
 import { adminScreens } from "./admin";
+import { CODE_WATCHDOG_JS, injectCodeWatchdog } from "./code-watchdog";
 import type { Env } from "./env";
 import { sandboxKeyFor } from "./gateway";
 import { parseLeaseHours } from "./lease";
@@ -162,6 +163,15 @@ async function forwardDevSandbox(env: Env, sub: string, path: string, request: R
 }
 
 app.get("/__af/code/status", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/status", c.req.raw));
+app.get("/__af/code/watchdog.js", () =>
+  new Response(CODE_WATCHDOG_JS, {
+    status: 200,
+    headers: {
+      "content-type": "application/javascript; charset=utf-8",
+      "cache-control": "no-store",
+    },
+  }),
+);
 
 app.post("/__af/code/wake", async (c) => {
   const res = await forwardDevSandbox(c.env, c.get("identity").sub, "/code/wake", c.req.raw);
@@ -356,9 +366,9 @@ app.all("*", async (c) => {
     headers.set("X-Sandbox-May-Start", documentLoad ? "1" : "0");
     const res = await c.env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
     if (res.status === 503 && documentLoad) {
-      const body = await res.clone().json<{ state?: string; step?: string }>().catch(() => null);
+      const body = await res.clone().json<{ state?: string; step?: string; reason?: string }>().catch(() => null);
       if (body?.state === "parked") {
-        return new Response(codeParkedPage(), {
+        return new Response(codeParkedPage(body.reason), {
           status: 503,
           headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" },
         });
@@ -366,6 +376,17 @@ app.all("*", async (c) => {
       return new Response(codeStartingPage(body?.step), {
         status: 503,
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "2" },
+      });
+    }
+    if (documentLoad && res.ok && (res.headers.get("content-type") ?? "").toLowerCase().includes("text/html")) {
+      const html = await res.text();
+      const headers = new Headers(res.headers);
+      headers.delete("content-length");
+      headers.delete("content-encoding");
+      return new Response(injectCodeWatchdog(html), {
+        status: res.status,
+        statusText: res.statusText,
+        headers,
       });
     }
     return res;

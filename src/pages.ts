@@ -117,7 +117,11 @@ export function codeStartingPage(step?: string): string {
 }
 
 /** After a planned stop of the VS Code sandbox. Waking takes a tap. */
-export function codeParkedPage(): string {
+export function codeParkedPage(reason?: string): string {
+  const heading =
+    reason === "idle"
+      ? "Your VS Code sandbox went to sleep after inactivity"
+      : "Your VS Code sandbox is asleep";
   return `<!doctype html>
 <html lang="en" style="background:${BG}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="color-scheme" content="dark"><meta name="theme-color" content="${BG}">
@@ -129,7 +133,7 @@ export function codeParkedPage(): string {
   main { max-width: 32rem; } h1 { font-size: 1.25rem; margin: 0 0 .25rem; } p { margin: 0 0 1rem; color: var(--muted); }
   button { font: inherit; padding: .6rem 1.2rem; min-height: 44px; border: 0; border-radius: 6px; background: var(--accent); color: #111; cursor: pointer; }
 </style></head>
-<body><main><h1>Your VS Code sandbox is asleep</h1><p>Your work was saved.</p>
+<body><main><h1>${escapeHtml(heading)}</h1><p>Your work was saved.</p>
 <form method="post" action="/__af/code/wake"><button>Wake VS Code</button></form></main></body></html>`;
 }
 

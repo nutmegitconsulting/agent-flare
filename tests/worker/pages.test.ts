@@ -25,7 +25,9 @@ describe("waiting screens", () => {
     expect(pages.codeStarting).not.toContain("<step>");
     expect(pages.launcher).not.toContain("<user@example.com>");
   });
-  it("codeParkedPage posts to /__af/code/wake", () => {
+  it("codeParkedPage posts to /__af/code/wake and shows idle reason when provided", () => {
     expect(pages.codeParked).toContain('action="/__af/code/wake"');
+    expect(pages.codeParked).toContain("Your VS Code sandbox is asleep");
+    expect(codeParkedPage("idle")).toContain("Your VS Code sandbox went to sleep after inactivity");
   });
 });

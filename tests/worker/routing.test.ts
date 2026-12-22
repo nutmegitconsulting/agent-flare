@@ -429,4 +429,80 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(seen).toHaveLength(1);
     expect(seen[0].redirect).toBe("manual");
   });
+
+  it("serves /__af/code/watchdog.js with no-store JS headers", async () => {
+    const res = await worker.fetch(
+      new Request("https://code.example.com/__af/code/watchdog.js", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      makeEnv() as never,
+      {} as never,
+    );
+    expect(res.status).toBe(200);
+    expect(res.headers.get("content-type")).toContain("application/javascript");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(await res.text()).toContain("window.__afCodeWatchdog");
+  });
+
+  it("injects the watchdog script with preserved CSP nonce on CODE_HOSTNAME HTML loads only", async () => {
+    const env = makeEnv(async (req) => {
+      if (new URL(req.url).pathname === "/static/app.js") {
+        return new Response("console.log('ok');", {
+          status: 200,
+          headers: { "content-type": "application/javascript", "content-length": "18" },
+        });
+      }
+      return new Response(
+        '<!doctype html><html><head><meta charset="utf-8"><script nonce="abc123">window.boot=1;</script></head><body>ok</body></html>',
+        {
+          status: 200,
+          headers: {
+            "content-type": "text/html; charset=utf-8",
+            "content-length": "120",
+            "content-encoding": "gzip",
+          },
+        },
+      );
+    });
+
+    const htmlRes = await worker.fetch(
+      new Request("https://code.example.com/?folder=/workspace", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "text/html", "Sec-Fetch-Mode": "navigate" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("content-length")).toBeNull();
+    expect(htmlRes.headers.get("content-encoding")).toBeNull();
+    const html = await htmlRes.text();
+    const watchdogIdx = html.indexOf('<script nonce="abc123" src="/__af/code/watchdog.js"></script>');
+    const bootIdx = html.indexOf('window.boot=1;');
+    expect(watchdogIdx).toBeGreaterThan(-1);
+    expect(watchdogIdx).toBeLessThan(bootIdx);
+
+    const jsRes = await worker.fetch(
+      new Request("https://code.example.com/static/app.js", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "*/*" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(jsRes.status).toBe(200);
+    expect(jsRes.headers.get("content-length")).toBe("18");
+    expect(await jsRes.text()).toBe("console.log('ok');");
+  });
+
+  it("renders idle sleep reason on codeParkedPage for parked 503 document loads", async () => {
+    const env = makeEnv(async () => Response.json({ state: "parked", reason: "idle" }, { status: 503 }));
+    const res = await worker.fetch(
+      new Request("https://code.example.com/", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "text/html" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(res.status).toBe(503);
+    expect(await res.text()).toContain("went to sleep after inactivity");
+  });
 });
