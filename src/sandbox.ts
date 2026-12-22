@@ -477,6 +477,23 @@ export class AgentSandbox extends Sandbox<Env> {
   // Snapshots
   // ---------------------------------------------------------------------------
 
+  /** List existing Hermes profiles and their DevSandbox wiring state. */
+  async listProfiles(): Promise<{
+    ok: boolean;
+    profiles?: Array<{ name: string; sandbox_enabled: boolean; backend: string | null; cwd: string | null }>;
+    error?: string;
+  }> {
+    if (!(await this.hasReadyFile())) {
+      return { ok: false, error: "container is not running" };
+    }
+    const result = await this.exec(`${AF_STATE} list-profiles ${HERMES_HOME}`);
+    try {
+      return JSON.parse(result.stdout);
+    } catch {
+      return { ok: false, error: result.stderr || result.stdout || "failed to list profiles" };
+    }
+  }
+
   /** Provision a new Hermes profile pre-wired to share this user's DevSandbox. */
   async createProfile(
     name: string,

@@ -32,6 +32,15 @@ vi.mock("@cloudflare/sandbox", () => ({
       agentSandboxCalls.push(`leaseStatus:${name}`);
       return { running: false, parked: true, lease: { reason: "parked" } };
     },
+    listProfiles: async () => {
+      agentSandboxCalls.push(`listProfiles:${name}`);
+      return {
+        ok: true,
+        profiles: [
+          { name: "work", sandbox_enabled: true, backend: "cloudflare_sandbox", cwd: "/workspace/work" },
+        ],
+      };
+    },
     createProfile: async (profileName: string, cwd?: string) => {
       agentSandboxCalls.push(`createProfile:${name}:${profileName}:${cwd ?? ""}`);
       return { ok: true, profile: profileName, path: `/home/hermes/.hermes/profiles/${profileName}`, cwd: cwd ?? null };
@@ -377,6 +386,23 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(seen[0].headers.get("Authorization")).toBeNull();
     expect(new URL(seen[1].url).pathname).toBe("/admin/users");
     expect(new URL(seen[1].url).search).toBe("?edit=1");
+  });
+
+  it("lists profiles via GET /__af/profiles", async () => {
+    const res = await worker.fetch(
+      new Request("https://agents.example.com/__af/profiles", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      makeEnv() as never,
+      {} as never,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      ok: true,
+      profiles: [
+        { name: "work", sandbox_enabled: true, backend: "cloudflare_sandbox", cwd: "/workspace/work" },
+      ],
+    });
   });
 
   it("passes 303 redirects from AI_PROXY through with redirect: manual", async () => {
