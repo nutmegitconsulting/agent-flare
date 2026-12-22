@@ -225,6 +225,48 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(seen.every((s) => s.key === "af-user-1")).toBe(true);
   });
 
+  it("forwards POST bodies on /__af/code/* without disturbing the request stream", async () => {
+    const bodies: { path: string; body: string }[] = [];
+    const env = makeEnv(async (req) => {
+      bodies.push({ path: new URL(req.url).pathname, body: await req.text() });
+      return Response.json({ ok: true });
+    });
+
+    const wakeRes = await worker.fetch(
+      new Request("https://code.example.com/__af/code/wake", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "Content-Type": "application/x-www-form-urlencoded",
+          Accept: "text/html",
+        },
+        body: "",
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(wakeRes.status).toBe(303);
+    expect(wakeRes.headers.get("location")).toBe("/");
+
+    const leaseRes = await worker.fetch(
+      new Request("https://code.example.com/__af/code/lease", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ hours: 2 }),
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(leaseRes.status).toBe(200);
+    expect(bodies).toEqual([
+      { path: "/code/wake", body: "" },
+      { path: "/code/lease", body: JSON.stringify({ hours: 2 }) },
+    ]);
+  });
+
   it("serves GET /__af/launch and read-only GET /__af/launcher/status", async () => {
     agentSandboxCalls.length = 0;
     const env = makeEnv(async () => Response.json({ code_running: false, parked: true }));

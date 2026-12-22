@@ -147,7 +147,7 @@ async function forwardDevSandbox(env: Env, sub: string, path: string, request: R
   headers.delete("cf-access-client-id");
   headers.delete("cf-access-client-secret");
   headers.set("X-Sandbox-Key", sandboxKeyFor(sub));
-  const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
+  const body = proxied.method === "GET" || proxied.method === "HEAD" ? undefined : await proxied.arrayBuffer();
   return env.DEV_SANDBOX.fetch(new Request(`https://dev-sandbox.internal${path}`, {
     method: request.method,
     headers,
