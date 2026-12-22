@@ -79,7 +79,7 @@ export function parkedPage(): string {
 <form method="post" action="/__af/wake"><button>Wake it up</button></form></main></body></html>`;
 }
 
-/** Shown while OpenVSCode-Server wakes. Polls /__af/code/status until ready, then reloads. */
+/** Shown while code-server (VS Code) wakes. Polls /__af/code/status until ready, then reloads. */
 export function codeStartingPage(step?: string): string {
   const message = step || "starting";
   return `<!doctype html>

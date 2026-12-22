@@ -9,7 +9,7 @@
 //   AF_IMAGE   a pushed registry image to run instead of building ./Dockerfile
 //   AF_DEV_SANDBOX_WORKER  optional: sidecar Worker name; enables the per-user dev-sandbox feature
 //   AF_AI_PROXY_WORKER     optional: curated AI proxy Worker name; enables http://ai.internal/v1
-//   AF_CODE_HOSTNAME       optional: secondary hostname for OpenVSCode-Server (e.g. code.example.com)
+//   AF_CODE_HOSTNAME       optional: secondary hostname for code-server / VS Code (e.g. code.example.com)
 //   AF_LOCAL_INFERENCE_SERVICE_ID  optional: Workers VPC Service ID; enables the private inference endpoint
 //   AF_WRANGLER_OUT   file to write; default wrangler.jsonc
 import { readFileSync, writeFileSync } from "node:fs";
@@ -65,7 +65,7 @@ if (services.length > 0) {
   text = text.slice(0, blockStart) + text.slice(blockEnd + "// END_DEV_SANDBOX".length);
 }
 
-// Optional secondary hostname for OpenVSCode-Server (AF_CODE_HOSTNAME).
+// Optional secondary hostname for code-server / VS Code (AF_CODE_HOSTNAME).
 const codeRouteStart = text.indexOf("// BEGIN_CODE_ROUTE");
 const codeRouteEnd = text.indexOf("// END_CODE_ROUTE");
 if (codeRouteStart === -1 || codeRouteEnd === -1) throw new Error("template no longer contains the code-route block");
