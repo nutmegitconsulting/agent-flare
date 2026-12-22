@@ -79,7 +79,7 @@ page.on("console", (msg) => {
   const text = msg.text();
   if (msg.type() === "error") {
     consoleLogs.push(`[console.error] ${text.slice(0, 300)}`);
-    if (/afSandboxTtl|af-sandbox-ttl|google-antigravity|command .* not found|CANNOT use API proposal|Activating extension .* failed|copilot-utility-small|No utility model is configured/i.test(text)) {
+    if (/afSandboxTtl|af-sandbox-ttl|google-antigravity|command .* not found|CANNOT use API proposal|Activating extension .* failed|copilot-utility-small|No utility model is configured|self-signed certificate/i.test(text)) {
       errors.push(`console.error: ${text}`);
     }
   }
@@ -115,7 +115,7 @@ async function sendPromptAndWait(promptText, expectedToken, label, screenshotNam
         }
         return rendered;
       }
-      if (/sorry, your request failed|no utility model|githubloginfailed|unauthorized|rate limit/i.test(raw)) {
+      if (/sorry, your request failed|no utility model|githubloginfailed|unauthorized|rate limit|self-signed certificate/i.test(raw)) {
         if (screenshotDir && screenshotName) {
           await page.screenshot({ path: join(screenshotDir, screenshotName) });
         }
@@ -200,10 +200,24 @@ try {
   await cfModelRow.click();
   await page.waitForTimeout(800);
   console.log(`selected CF model: ${cfModelName}`);
-  await sendPromptAndWait("Reply with only the single word: PONG", "PONG", "Cloudflare AI Gateway", "byok-cf-response.png");
+  await sendPromptAndWait("Reply with only the single word: PONG", "PONG", "Cloudflare AI Gateway (Gemma)", "byok-cf-response.png");
+
+  // 5b. Test live inference on Cloudflare AI Gateway GPT OSS 20b!
+  const newChatBtn = page.locator('.auxiliarybar a.action-label[aria-label^="New Chat"]').first();
+  await newChatBtn.click();
+  await page.waitForTimeout(1_000);
+  await picker.click();
+  await page.waitForTimeout(1_000);
+  await page.locator('.context-view [role="radio"][aria-label="Cloudflare AI Gateway"]').first().click();
+  await page.waitForTimeout(600);
+  const gptOssRow = page.locator(".context-view .monaco-list-row", { hasText: /GPT OSS 20b/i }).first();
+  const gptOssName = (await gptOssRow.textContent())?.trim() || "CF GPT OSS 20b";
+  await gptOssRow.click();
+  await page.waitForTimeout(800);
+  console.log(`selected CF model: ${gptOssName}`);
+  await sendPromptAndWait("Reply with only the single word: GPTOSSOK", "GPTOSSOK", "Cloudflare AI Gateway (GPT OSS 20b)", "byok-gpt-oss-response.png");
 
   // 6. Start a New Chat and test live inference on Internal AI!
-  const newChatBtn = page.locator('.auxiliarybar a.action-label[aria-label^="New Chat"]').first();
   await newChatBtn.click();
   await page.waitForTimeout(1_000);
   await picker.click();
