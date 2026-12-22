@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 /**
  * Live dev E2E smoke test for coder/code-server + af-sandbox-ttl + Google Antigravity +
- * native Copilot Chat / Custom Endpoints using a Cloudflare Access Service Token (dev-only).
+ * native Copilot Chat / BYOK Custom Endpoints (Cloudflare AI Gateway + Internal AI)
+ * using a Cloudflare Access Service Token (dev-only).
  *
  * Usage:
  *   AF_CODE_HOSTNAME=code-dev.example.com \
@@ -10,10 +11,12 @@
  *   node scripts/smoke-code-dev.mjs
  */
 import { createRequire } from "node:module";
+import { join } from "node:path";
 
 const host = (process.env.AF_CODE_HOSTNAME || process.argv[2] || "").trim().replace(/^https?:\/\//, "").replace(/\/+$/, "");
 const clientId = (process.env.AF_DEV_ACCESS_CLIENT_ID || "").trim();
 const clientSecret = (process.env.AF_DEV_ACCESS_CLIENT_SECRET || "").trim();
+const screenshotDir = (process.env.SMOKE_SCREENSHOT_DIR || "").trim();
 
 if (!host || !clientId || !clientSecret) {
   console.error("Usage: AF_CODE_HOSTNAME=<host> AF_DEV_ACCESS_CLIENT_ID=<id> AF_DEV_ACCESS_CLIENT_SECRET=<secret> node scripts/smoke-code-dev.mjs");
@@ -76,11 +79,55 @@ page.on("console", (msg) => {
   const text = msg.text();
   if (msg.type() === "error") {
     consoleLogs.push(`[console.error] ${text.slice(0, 300)}`);
-    if (/afSandboxTtl|af-sandbox-ttl|google-antigravity|command .* not found|CANNOT use API proposal|Activating extension .* failed/i.test(text)) {
+    if (/afSandboxTtl|af-sandbox-ttl|google-antigravity|command .* not found|CANNOT use API proposal|Activating extension .* failed|copilot-utility-small|No utility model is configured/i.test(text)) {
       errors.push(`console.error: ${text}`);
     }
   }
 });
+
+async function sendPromptAndWait(promptText, expectedToken, label, screenshotName) {
+  const inputBox = page.locator(".auxiliarybar .interactive-input-editor .view-lines, .auxiliarybar .interactive-input-part .monaco-editor").first();
+  await inputBox.waitFor({ state: "visible", timeout: 15_000 });
+  await inputBox.click();
+  await page.waitForTimeout(200);
+  await page.keyboard.type(promptText);
+  await page.waitForTimeout(200);
+  await page.keyboard.press("Enter");
+  console.log(`sent prompt to ${label}: "${promptText}"`);
+
+  const responseLocator = page.locator(".auxiliarybar .interactive-response").last();
+  const deadline = Date.now() + 45_000;
+  let lastText = "";
+  while (Date.now() < deadline) {
+    await page.waitForTimeout(2_000);
+    const count = await responseLocator.count();
+    if (count > 0) {
+      const rendered = (await responseLocator.locator(".rendered-markdown").allTextContents().catch(() => []))
+        .join(" ")
+        .replace(/\s+/g, " ")
+        .trim();
+      const raw = ((await responseLocator.textContent().catch(() => "")) || "").replace(/\s+/g, " ").trim();
+      lastText = rendered || raw;
+      if (rendered.toUpperCase().includes(expectedToken.toUpperCase())) {
+        console.log(`${label} response verified: "${rendered.slice(0, 200)}"`);
+        if (screenshotDir && screenshotName) {
+          await page.screenshot({ path: join(screenshotDir, screenshotName) });
+        }
+        return rendered;
+      }
+      if (/sorry, your request failed|no utility model|githubloginfailed|unauthorized|rate limit/i.test(raw)) {
+        if (screenshotDir && screenshotName) {
+          await page.screenshot({ path: join(screenshotDir, screenshotName) });
+        }
+        throw new Error(`${label} returned error response: ${raw.slice(0, 400)}`);
+      }
+    }
+  }
+  if (screenshotDir && screenshotName) {
+    await page.screenshot({ path: join(screenshotDir, screenshotName) });
+  }
+  throw new Error(`${label} did not return "${expectedToken}" within 45s (last seen: ${lastText.slice(0, 400)})`);
+}
 
 try {
   await page.goto(`https://${host}/?folder=/workspace`, { waitUntil: "domcontentloaded", timeout: 120_000 });
@@ -107,16 +154,72 @@ try {
   const chipText = (await chip.textContent())?.trim() || "";
   console.log("status bar chip:", chipText);
 
-  // 4. Verify the Chat pane is NOT showing the remote-Copilot BYOK disabled warning.
-  await page.waitForTimeout(3000);
-  const remoteByokWarnCount = await page.locator("body", { hasText: /BYOK\) models aren't available in this remote Copilot session/i }).count();
+  // 4. Directly open the Chat model picker (WITHOUT opening Manage Language Models first!)
+  // and wait for primeLanguageModels() in af-sandbox-ttl to populate both BYOK provider tabs.
+  const picker = page.locator(".auxiliarybar .model-picker-name").first();
+  await picker.waitFor({ state: "visible", timeout: 20_000 });
+  let cfTabVisible = false;
+  let internalTabVisible = false;
+  const pickerDeadline = Date.now() + 30_000;
+  while (Date.now() < pickerDeadline) {
+    await picker.click();
+    await page.waitForTimeout(1_000);
+    cfTabVisible = await page.locator('.context-view [role="radio"][aria-label="Cloudflare AI Gateway"]').isVisible().catch(() => false);
+    internalTabVisible = await page.locator('.context-view [role="radio"][aria-label="Internal AI"]').isVisible().catch(() => false);
+    if (cfTabVisible && internalTabVisible) {
+      break;
+    }
+    await page.keyboard.press("Escape");
+    await page.waitForTimeout(2_000);
+  }
+  if (!cfTabVisible || !internalTabVisible) {
+    throw new Error(`BYOK provider tabs did not auto-load in Chat model picker (cf=${cfTabVisible}, internal=${internalTabVisible})`);
+  }
+  console.log("BYOK model picker auto-loaded BOTH tabs on startup (Cloudflare AI Gateway + Internal AI)");
+
+  // Check there is no remote-Copilot BYOK warning and no "Set BYOK utility models" banner.
+  const remoteByokWarnCount = await page.locator(".auxiliarybar", { hasText: /BYOK\) models aren't available in this remote Copilot session/i }).count();
   if (remoteByokWarnCount > 0) {
-    errors.push("Chat pane shows remote Copilot BYOK disabled warning (local agent harness not active)");
+    errors.push("Chat pane shows remote Copilot BYOK disabled warning");
   } else {
     console.log("chat harness: no remote BYOK warning");
   }
+  const utilityBannerCount = await page.locator(".auxiliarybar", { hasText: /Set BYOK utility models/i }).count();
+  if (utilityBannerCount > 0) {
+    errors.push("Chat pane shows 'Set BYOK utility models' banner (chat.byokUtilityModelDefault not applied)");
+  } else {
+    console.log("chat utility models: no setup banner");
+  }
 
-  // 5. Click the chip and verify the QuickPick menu rows.
+  // 5. Test live inference on Cloudflare AI Gateway!
+  const cfTab = page.locator('.context-view [role="radio"][aria-label="Cloudflare AI Gateway"]').first();
+  await cfTab.click();
+  await page.waitForTimeout(600);
+  const cfModelRow = page.locator(".context-view .monaco-list-row", { hasText: /Gemma|GPT|Inkling|DeepSeek/i }).first();
+  const cfModelName = (await cfModelRow.textContent())?.trim() || "first CF model";
+  await cfModelRow.click();
+  await page.waitForTimeout(800);
+  console.log(`selected CF model: ${cfModelName}`);
+  await sendPromptAndWait("Reply with only the single word: PONG", "PONG", "Cloudflare AI Gateway", "byok-cf-response.png");
+
+  // 6. Start a New Chat and test live inference on Internal AI!
+  const newChatBtn = page.locator('.auxiliarybar a.action-label[aria-label^="New Chat"]').first();
+  await newChatBtn.click();
+  await page.waitForTimeout(1_000);
+  await picker.click();
+  await page.waitForTimeout(1_000);
+  const internalTab = page.locator('.context-view [role="radio"][aria-label="Internal AI"]').first();
+  await internalTab.waitFor({ state: "visible", timeout: 10_000 });
+  await internalTab.click();
+  await page.waitForTimeout(600);
+  const internalModelRow = page.locator(".context-view .monaco-list-row", { hasText: /inkling/i }).first();
+  const internalModelName = (await internalModelRow.textContent())?.trim() || "first Internal AI model";
+  await internalModelRow.click();
+  await page.waitForTimeout(800);
+  console.log(`selected Internal AI model: ${internalModelName}`);
+  await sendPromptAndWait("Reply with only the single word: INTERNALOK", "INTERNALOK", "Internal AI", "byok-internal-response.png");
+
+  // 7. Click the Sandbox chip and verify the QuickPick menu rows & Refresh AI Models toast.
   await chip.click();
   const quickInput = page.locator(".quick-input-widget");
   await quickInput.waitFor({ state: "visible", timeout: 10_000 });
@@ -128,46 +231,19 @@ try {
     }
   }
   console.log("QuickPick menu verified (Keep awake 1h + Refresh AI Models + Save & Stop)");
-
-  // Trigger "Refresh AI Models" and verify sync toast.
   await quickInput.locator(".monaco-list-row", { hasText: "Refresh AI Models" }).first().click();
   const syncToast = page.locator(".notification-list-item", { hasText: /AI models synced/i }).first();
   await syncToast.waitFor({ state: "visible", timeout: 15_000 });
   console.log("sync toast:", (await syncToast.textContent())?.trim());
 
-  // 6. Verify Google Antigravity extension icon in Activity Bar.
+  // 8. Verify Google Antigravity extension icon in Activity Bar.
   const antigravityIcon = page.locator('.activitybar [aria-label*="Antigravity" i], .composite-bar [aria-label*="Antigravity" i]').first();
   await antigravityIcon.waitFor({ state: "visible", timeout: 30_000 });
-  const activityLabels = await page.locator(".activitybar .action-label").evaluateAll((els) =>
-    els.map((e) => e.getAttribute("aria-label") || e.textContent || "").filter(Boolean),
-  );
-  console.log("activity bar items:", JSON.stringify(activityLabels));
+  console.log("Google Antigravity activity bar icon visible");
 
-  // 7. Verify native VS Code Chat / Language Models UI lists synced custom endpoint models.
-  await page.keyboard.press("F1");
-  await quickInput.waitFor({ state: "visible", timeout: 10_000 });
-  const cmdInput = quickInput.locator("input.input");
-  await cmdInput.fill(">Chat: Manage Language Models");
-  await page.waitForTimeout(800);
-  const manageLmRows = await quickInput.locator(".monaco-list-row").allTextContents();
-  console.log("command palette (Chat: Manage Language Models):", JSON.stringify(manageLmRows.slice(0, 5)));
-  const hasManageLm = manageLmRows.some((t) => /Manage Language Models/i.test(t));
-  if (!hasManageLm) {
-    errors.push(`Command "Chat: Manage Language Models" not found in Command Palette`);
-  } else {
-    await page.keyboard.press("Enter");
-    const cfGroupRow = page.locator(".monaco-list-row", { hasText: "Cloudflare AI Gateway" }).first();
-    await cfGroupRow.waitFor({ state: "visible", timeout: 15_000 });
-    await page.waitForTimeout(500);
-    const allLmRows = await page.locator(".monaco-list-row").allTextContents();
-    console.log("language models rows:", JSON.stringify(allLmRows));
-    const hasInternal = allLmRows.some((t) => t.includes("Internal AI"));
-    console.log("Internal AI group visible:", hasInternal);
-  }
-
-  // 8. Verify no critical VS Code error notification appeared.
+  // 9. Verify no critical VS Code error notification appeared.
   const notifications = await page.locator(".notification-list-item").allTextContents();
-  const badNotifs = notifications.filter((t) => /afSandboxTtl|not found|failed|cannot activate/i.test(t));
+  const badNotifs = notifications.filter((t) => /afSandboxTtl|not found|failed|cannot activate|utility model/i.test(t));
   if (badNotifs.length) {
     errors.push(`notification: ${badNotifs.join(" | ")}`);
   }
@@ -176,7 +252,7 @@ try {
     console.log("console errors seen:", JSON.stringify(consoleLogs));
     throw new Error(`Errors detected:\n${errors.join("\n")}`);
   }
-  console.log("PASS: live code-dev smoke test succeeded");
+  console.log("PASS: live code-dev BYOK E2E smoke test succeeded");
 } finally {
   await browser.close();
 }
