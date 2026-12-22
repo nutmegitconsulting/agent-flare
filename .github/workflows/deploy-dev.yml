@@ -42,7 +42,6 @@ jobs:
           AF_AI_PROXY_WORKER: ${{ secrets.AF_AI_PROXY_WORKER }}
           AF_AI_PROXY_HOSTNAME: ${{ secrets.AF_AI_PROXY_HOSTNAME }}
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
-          AF_DEV_SANDBOX_WORKER: ${{ secrets.AF_DEV_SANDBOX_WORKER }}
           AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
           AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
 
