@@ -52,6 +52,14 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MASTER_KEY: ${{ secrets.MASTER_KEY }}
 
+      - name: Ensure optional DEV_SERVICE_TOKEN_ID worker secret (dev only)
+        if: ${{ secrets.AF_DEV_SERVICE_TOKEN_ID != '' }}
+        run: printf '%s' "$DEV_SERVICE_TOKEN_ID" | npx wrangler secret put DEV_SERVICE_TOKEN_ID
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          DEV_SERVICE_TOKEN_ID: ${{ secrets.AF_DEV_SERVICE_TOKEN_ID }}
+
       - name: Deploy
         run: npm run deploy
         env:
