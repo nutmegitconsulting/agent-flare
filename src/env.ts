@@ -28,7 +28,7 @@ export interface Env {
    */
   AI_PROXY_HOSTNAME?: string;
   /**
-   * Optional: secondary hostname for OpenVSCode-Server (e.g. "code.example.com").
+   * Optional: secondary hostname for code-server / VS Code (e.g. "code.example.com").
    * Requests to this hostname route directly to DEV_SANDBOX without waking AgentSandbox.
    */
   CODE_HOSTNAME?: string;
