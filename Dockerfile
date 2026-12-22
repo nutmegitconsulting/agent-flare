@@ -71,9 +71,9 @@ COPY --chmod=644 container/build-ca-env.sh /usr/local/lib/af-build-ca-env
 USER hermes
 WORKDIR /home/hermes
 ENV HOME=/home/hermes
-# Tested Hermes commit. The webapp and its auth internals move fast, so bump this
+# Tested Hermes commit (v1.0.8). The webapp and its auth internals move fast, so bump this
 # deliberately and re-run tests/container/run.sh.
-ARG HERMES_COMMIT=e84079c39520fd83a678a41cbeaab2c01dc4c114
+ARG HERMES_COMMIT=a6a705983d77be85fa50121eb5f7768f4f6c321d
 RUN --mount=type=secret,id=build_ca,uid=1000,required=false \
     . /usr/local/lib/af-build-ca-env \
     && UV_PYTHON_INSTALL_DIR=/opt/uv/python \
