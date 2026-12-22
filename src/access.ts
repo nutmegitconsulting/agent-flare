@@ -19,6 +19,8 @@ export interface AccessConfig {
   audience: string;
   /** Test seam: the JWKS as JSON instead of fetching it. See ALLOW_TEST_JWKS in env.ts. */
   jwksJson?: string;
+  /** Dev-only: allowlisted Cloudflare Access Service Token Client ID (common_name). Never set in prod. */
+  devServiceTokenId?: string;
   fetcher?: typeof fetch;
   now?: () => number;
 }
@@ -69,7 +71,7 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   let header: { alg?: string; kid?: string };
   let claims: {
     iss?: string; aud?: string | string[]; sub?: string; email?: string; name?: string;
-    exp?: number; nbf?: number;
+    common_name?: string; exp?: number; nbf?: number;
   };
   try {
     header = decodePart(parts[0]);
@@ -105,8 +107,20 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   const now = Math.floor((config.now ?? Date.now)() / 1000);
   if (typeof claims.exp !== "number" || claims.exp + CLOCK_SKEW_SECONDS < now) throw new AccessError("expired");
   if (typeof claims.nbf === "number" && claims.nbf - CLOCK_SKEW_SECONDS > now) throw new AccessError("not yet valid");
-  // Service tokens have an empty sub. They have no user, so they get no container.
-  if (!claims.sub || !claims.email) throw new AccessError("token has no user identity");
+  // Service tokens have an empty sub. They have no user, so they get no container —
+  // except when an explicit dev-only service token Client ID is allowlisted for E2E tests.
+  if (!claims.sub || !claims.email) {
+    const allowedServiceToken = config.devServiceTokenId?.trim();
+    if (allowedServiceToken && claims.common_name && claims.common_name === allowedServiceToken) {
+      return {
+        sub: "svc-e2e-bot",
+        email: "e2e-bot@dev.local",
+        name: "Dev E2E Service Token",
+        issuer,
+      };
+    }
+    throw new AccessError("token has no user identity");
+  }
 
   return { sub: claims.sub, email: claims.email.toLowerCase(), name: claims.name, issuer };
 }

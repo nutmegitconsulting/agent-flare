@@ -55,6 +55,12 @@ export interface Env {
   MASTER_KEY: string;
   /** Optional Worker secret: credential for api_token providers. */
   CLOUDFLARE_AI_API_TOKEN?: string;
+  /**
+   * Dev-only Worker secret: Cloudflare Access Service Token Client ID (common_name)
+   * allowed to authenticate as an isolated E2E test user (`svc-e2e-bot`).
+   * Never set in production.
+   */
+  DEV_SERVICE_TOKEN_ID?: string;
 
   /**
    * Local tests only. When ALLOW_TEST_JWKS is "1", Access keys come from TEST_JWKS instead of

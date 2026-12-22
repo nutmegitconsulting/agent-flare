@@ -49,6 +49,7 @@ app.use("*", async (c, next) => {
       teamDomain: c.env.ACCESS_TEAM_DOMAIN,
       audience: c.env.ACCESS_AUD_TAG,
       jwksJson: c.env.ALLOW_TEST_JWKS === "1" ? c.env.TEST_JWKS : undefined,
+      devServiceTokenId: c.env.DEV_SERVICE_TOKEN_ID,
     });
     c.set("identity", identity);
     c.set("jwt", jwt);

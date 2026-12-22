@@ -65,8 +65,26 @@ describe("verifyAccessJwt", () => {
   });
 
   it("rejects service tokens, which have no user", async () => {
-    await expect(verifyAccessJwt(await sign({ ...good(), sub: "", email: undefined }), config()))
+    await expect(verifyAccessJwt(await sign({ ...good(), sub: "", email: undefined, common_name: "svc-id.access" }), config()))
       .rejects.toThrow("no user identity");
+  });
+
+  it("allows an allowlisted dev service token only when devServiceTokenId matches common_name", async () => {
+    const svcClaims = { iss: ISS, aud: [AUD], sub: "", common_name: "dev-e2e-client.access", exp: Math.floor(Date.now() / 1000) + 600 };
+    const devCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access" };
+
+    const identity = await verifyAccessJwt(await sign(svcClaims), devCfg);
+    expect(identity).toMatchObject({ sub: "svc-e2e-bot", email: "e2e-bot@dev.local", issuer: ISS });
+
+    await expect(verifyAccessJwt(await sign({ ...svcClaims, common_name: "other-client.access" }), devCfg))
+      .rejects.toThrow("no user identity");
+
+    await expect(verifyAccessJwt(await sign({ ...svcClaims, aud: ["wrong-aud"] }), devCfg))
+      .rejects.toThrow("audience");
+
+    const other = await generate();
+    await expect(verifyAccessJwt(await sign(svcClaims, undefined, other.privateKey), devCfg))
+      .rejects.toThrow("invalid signature");
   });
 
   it("refuses to run unconfigured", async () => {
