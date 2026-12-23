@@ -460,12 +460,12 @@ app.all("*", async (c) => {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "2" },
       });
     }
-    const isProxiedSubpath = url.pathname.startsWith("/proxy/") || url.pathname.startsWith("/absproxy/");
+    const isTopLevelWorkbench = url.pathname === "/" || url.pathname === "/index.html";
     let setCookieHeader: string | null = null;
     if (
       documentLoad &&
       res.ok &&
-      !isProxiedSubpath &&
+      isTopLevelWorkbench &&
       c.env.MASTER_KEY &&
       c.env.MASTER_KEY.length >= 32 &&
       parentDomainOf(c.env.CODE_HOSTNAME)
@@ -482,7 +482,7 @@ app.all("*", async (c) => {
     if (
       documentLoad &&
       res.ok &&
-      !isProxiedSubpath &&
+      isTopLevelWorkbench &&
       (res.headers.get("content-type") ?? "").toLowerCase().includes("text/html")
     ) {
       const html = await res.text();
