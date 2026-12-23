@@ -16,7 +16,26 @@ import { parse } from "yaml";
 
 export const MAX_CONFIG_BYTES = 256 * 1024;
 
-const userKey = (sub: string) => `config/users/${sub}/config.yaml`;
+const SAFE_SUB_RE = /^[A-Za-z0-9._|:@-]{1,128}$/;
+
+/** Validates an identity sub before interpolating it into an R2 key prefix. */
+export function assertSafeSub(sub: string): string {
+  if (
+    !sub ||
+    sub === "." ||
+    sub === ".." ||
+    sub.includes("..") ||
+    sub.includes("/") ||
+    sub.includes("\\") ||
+    sub.includes("\0") ||
+    !SAFE_SUB_RE.test(sub)
+  ) {
+    throw new Error("invalid user identifier");
+  }
+  return sub;
+}
+
+const userKey = (sub: string) => `config/users/${assertSafeSub(sub)}/config.yaml`;
 const roleKey = (role: string) => `templates/${role}/config.yaml`;
 
 /** Key names that hold a credential when they carry a literal value. */

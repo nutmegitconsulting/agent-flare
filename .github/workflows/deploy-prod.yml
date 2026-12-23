@@ -20,14 +20,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: production
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm test
 
       - name: Check required production secrets
@@ -92,6 +93,8 @@ jobs:
           AF_TEMPLATE_SECRETS: ${{ secrets.AF_TEMPLATE_SECRETS }}
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
           AF_IMAGE: ${{ secrets.AF_IMAGE }}
+
+      - run: node scripts/check-deploy.mjs wrangler.jsonc --prod
 
       - name: Deploy
         run: npm run deploy

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { accountConfigFor, checkConfigText, checkLoadable, saveBaseConfig, syncAccountConfig, inlineSecrets, loadRoleConfig, loadUserConfig, MAX_CONFIG_BYTES, saveRoleConfig, saveUserConfig } from "../../src/userconfig";
+import { accountConfigFor, assertSafeSub, checkConfigText, checkLoadable, saveBaseConfig, syncAccountConfig, inlineSecrets, loadRoleConfig, loadUserConfig, MAX_CONFIG_BYTES, saveRoleConfig, saveUserConfig } from "../../src/userconfig";
 
 function fakeBucket() {
   const objects = new Map<string, string>();
@@ -41,6 +41,25 @@ describe("inlineSecrets", () => {
   it("walks nested mappings and lists, ignoring numbers and names that only look alike", () => {
     expect(inlineSecrets({ a: { token: "t" }, b: [{ Secret: "s" }], c: { token: 4096 }, max_tokens: "x" }))
       .toEqual(["a.token", "b[0].Secret"]);
+  });
+});
+
+describe("assertSafeSub (INFO-07)", () => {
+  it("accepts valid subs", () => {
+    for (const ok of [
+      "550e8400-e29b-41d4-a716-446655440000",
+      "User-1",
+      "auth0|123",
+      "svc-e2e-bot",
+    ]) {
+      expect(assertSafeSub(ok)).toBe(ok);
+    }
+  });
+
+  it("rejects path traversal, separators, NUL, spaces, and empty strings", () => {
+    for (const bad of ["", ".", "..", "../etc", "a/b", "a\\b", "a\0b", "has space", "a..b"]) {
+      expect(() => assertSafeSub(bad)).toThrow("invalid user identifier");
+    }
   });
 });
 

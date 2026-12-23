@@ -69,6 +69,13 @@ describe("overrides", () => {
     expect(p.base_url).toBe("https://gateway.ai.cloudflare.com/v1/acct/eng/compat");
     expect(withGateway("https://other.example/v1", "eng")).toBe("https://other.example/v1");
   });
+  it("rejects unsafe gateway IDs containing replacement tokens or path characters (INFO-06)", () => {
+    const url = "https://gateway.ai.cloudflare.com/v1/acct/default/compat";
+    for (const bad of ["$1", "$&", "../other", "a/b", ""]) {
+      expect(withGateway(url, bad)).toBe(url);
+    }
+    expect(withGateway(url, "valid_gw-123")).toBe("https://gateway.ai.cloudflare.com/v1/acct/valid_gw-123/compat");
+  });
   it("sets the default model directly, even if not listed in entry.models", () => {
     expect(applyOverride([provider()], { default_model: "b" })[0].model).toBe("b");
     expect(applyOverride([provider()], { default_model: "not-listed" })[0].model).toBe("not-listed");

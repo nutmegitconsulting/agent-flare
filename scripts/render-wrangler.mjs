@@ -49,6 +49,12 @@ const replacements = [
   ['"image": "./Dockerfile"', `"image": "${env.AF_IMAGE || "./Dockerfile"}"`],
   ['"AI_PROXY_HOSTNAME": "cf-aig-proxy.dev"', `"AI_PROXY_HOSTNAME": "${env.AF_AI_PROXY_HOSTNAME?.trim() || "cf-aig-proxy.dev"}"`],
 ];
+if (env.AF_ALLOW_DEV_SERVICE_TOKEN === "1") {
+  replacements.push([
+    '"SANDBOX_TRANSPORT": "rpc",',
+    '"SANDBOX_TRANSPORT": "rpc",\n    "ALLOW_DEV_SERVICE_TOKEN": "1",',
+  ]);
+}
 let text = readFileSync("wrangler.example.jsonc", "utf8");
 
 // Optional dev-sandbox and ai-proxy service bindings: rendered in with the Worker names,

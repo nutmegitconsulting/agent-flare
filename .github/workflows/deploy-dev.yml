@@ -17,14 +17,15 @@ jobs:
     runs-on: ubuntu-latest
     environment: development
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           cache: npm
 
       - run: npm ci
+      - run: npm audit --omit=dev --audit-level=high
       - run: npm test
 
       - name: Render wrangler config
@@ -44,6 +45,7 @@ jobs:
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
           AF_MAX_INSTANCES: ${{ secrets.AF_MAX_INSTANCES }}
           AF_INSTANCE_TYPE: ${{ secrets.AF_INSTANCE_TYPE }}
+          AF_ALLOW_DEV_SERVICE_TOKEN: ${{ secrets.AF_DEV_SERVICE_TOKEN_ID != '' && '1' || '' }}
 
       - name: Ensure MASTER_KEY worker secret
         run: printf '%s' "$MASTER_KEY" | npx wrangler secret put MASTER_KEY

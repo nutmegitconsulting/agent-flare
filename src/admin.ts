@@ -2,7 +2,8 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { chooseTheme, contrastWarnings, customCookie, CUSTOM_FIELDS, DEFAULT_THEME, THEME_NAMES, themeCookie, themeFromCookies, THEMES, validateCustom, type Theme, type ThemeName } from "./themes";
 /**
  * The admin screens. Server-rendered, with no script. They are mounted behind the same checks as every admin
- * route: the Worker's Access JWT verification and ADMIN_EMAILS. Cross-site writes are refused by a WAF rule. ADMIN_EMAILS
+ * route: the Worker's Access JWT verification and ADMIN_EMAILS. Mutating routes enforce in-Worker
+ * same-origin CSRF checks, with a Cloudflare WAF rule as defense-in-depth. ADMIN_EMAILS
  * is a Worker var, and nothing here can change it, so an admin can't lose access through these screens.
  *
  * A role is a template; assigning one is an entry in assignments.users. Roles supply provider credentials,
@@ -14,8 +15,8 @@ import { chooseTheme, contrastWarnings, customCookie, CUSTOM_FIELDS, DEFAULT_THE
 import type { Context, Hono } from "hono";
 import type { AccessIdentity } from "./access";
 import {
-  bootKeyStatuses, clearEnvValue, clearProviderKey, ENV_NAME_RE, envStatuses, keyStatuses, setEnvValue, setProviderKey,
-  type EnvScope, type KeyScope, type KeyStatus,
+  bootKeyStatuses, clearEnvValue, clearProviderKey, envStatuses, keyStatuses, setEnvValue, setProviderKey,
+  validateEnvName, type EnvScope, type KeyScope, type KeyStatus,
 } from "./credentials";
 import { configFingerprint, overrideKey, resolveEffective, type Effective, type UserOverride } from "./effective";
 import type { Env } from "./env";
@@ -682,7 +683,7 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     if (/YOUR_[A-Z0-9_]+/.test(JSON.stringify(entry))) return problem("Replace the YOUR_ placeholders first.", back);
     await c.env.BACKUP_BUCKET.put(`templates/${role}/template.json`, JSON.stringify({ ...definition, providers: parsed.entries }, null, 2));
     await audit(c, "role.save", role, {
-      provider: entry.name, gateway: entry.gateway_id, default: entry.model, credential: entry.credential, mode: entry.mode,
+      provider: entry.name, gateway: entry.gateway_id, default: entry.model,
     });
     return seeOther(back);
   });
@@ -733,7 +734,8 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
   async function saveEnv(c: Ctx, scope: EnvScope, target: string, back: string): Promise<Response> {
     const body = await c.req.parseBody();
     const name = String(body.name ?? "").trim();
-    if (!ENV_NAME_RE.test(name)) return problem("A variable name is letters, digits and underscores, and doesn't start with a digit.", back);
+    const nameError = validateEnvName(name);
+    if (nameError) return problem(nameError, back);
     if (body.action === "clear") {
       await clearEnvValue(c.env, scope, name);
       await audit(c, "env.clear", target, { scope: scope.kind, name });

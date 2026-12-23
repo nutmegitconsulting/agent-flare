@@ -15,6 +15,7 @@
  */
 import type { DirectoryBackup, Sandbox } from "@cloudflare/sandbox";
 import { removeFromIndex } from "./prune";
+import { assertSafeSub } from "./userconfig";
 
 export const HERMES_HOME = "/home/hermes/.hermes";
 const STAGE_DIR = "/home/.agent-flare-stage";
@@ -36,7 +37,7 @@ export interface BackupEntry {
 /** The one archive of a backup. */
 export const backupKey = (id: string) => `backups/${id}/data.sqsh`;
 
-const indexKey = (sub: string) => `users/${sub}/backups-index.json`;
+const indexKey = (sub: string) => `users/${assertSafeSub(sub)}/backups-index.json`;
 
 export async function getIndex(bucket: R2Bucket, sub: string): Promise<BackupEntry[]> {
   const object = await bucket.get(indexKey(sub));

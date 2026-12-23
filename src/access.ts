@@ -21,6 +21,8 @@ export interface AccessConfig {
   jwksJson?: string;
   /** Dev-only: allowlisted Cloudflare Access Service Token Client ID (common_name). Never set in prod. */
   devServiceTokenId?: string;
+  /** Dev-only: must be explicitly true to honor devServiceTokenId. Never set in prod. */
+  allowDevServiceToken?: boolean;
   fetcher?: typeof fetch;
   now?: () => number;
 }
@@ -110,7 +112,7 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   // Service tokens have an empty sub. They have no user, so they get no container —
   // except when an explicit dev-only service token Client ID is allowlisted for E2E tests.
   if (!claims.sub || !claims.email) {
-    const allowedServiceToken = config.devServiceTokenId?.trim();
+    const allowedServiceToken = config.allowDevServiceToken === true ? config.devServiceTokenId?.trim() : undefined;
     if (allowedServiceToken && claims.common_name && claims.common_name === allowedServiceToken) {
       return {
         sub: "svc-e2e-bot",

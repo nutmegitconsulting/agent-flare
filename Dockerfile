@@ -74,12 +74,15 @@ ENV HOME=/home/hermes
 # Tested Hermes commit (v1.0.8). The webapp and its auth internals move fast, so bump this
 # deliberately and re-run tests/container/run.sh.
 ARG HERMES_COMMIT=a6a705983d77be85fa50121eb5f7768f4f6c321d
+ARG HERMES_INSTALL_SHA256=4ce214a9ab9b862c1c950f2fa7fc5cb7d8da4e62fae82e3f775e82ce8ed0265c
 RUN --mount=type=secret,id=build_ca,uid=1000,required=false \
     . /usr/local/lib/af-build-ca-env \
-    && UV_PYTHON_INSTALL_DIR=/opt/uv/python \
-    UV_PYTHON_BIN_DIR=/opt/uv/bin \
-    curl -fsSL https://hermes-agent.nousresearch.com/install.sh \
-      | bash -s -- --skip-setup --non-interactive --skip-browser --commit "$HERMES_COMMIT" --hermes-home /opt/hermes-install \
+    && curl -fsSL "https://raw.githubusercontent.com/NousResearch/hermes-agent/${HERMES_COMMIT}/scripts/install.sh" -o /tmp/hermes-install.sh \
+    && ( trap 'rm -f /tmp/hermes-install.sh' EXIT \
+         && printf '%s  /tmp/hermes-install.sh\n' "$HERMES_INSTALL_SHA256" | sha256sum -c - \
+         && UV_PYTHON_INSTALL_DIR=/opt/uv/python \
+            UV_PYTHON_BIN_DIR=/opt/uv/bin \
+            bash /tmp/hermes-install.sh --skip-setup --non-interactive --skip-browser --commit "$HERMES_COMMIT" --hermes-home /opt/hermes-install ) \
     && rm -rf /home/hermes/.cache /home/hermes/.npm \
     && chown -R hermes:hermes /opt/uv /home/hermes
 

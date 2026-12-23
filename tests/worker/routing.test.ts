@@ -1,5 +1,7 @@
 import { beforeAll, describe, expect, it, vi } from "vitest";
 
+import { injectCodeWatchdog } from "../../src/code-watchdog";
+
 const agentSandboxCalls: string[] = [];
 
 vi.mock("cloudflare:workers", () => ({
@@ -369,7 +371,7 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     const r2 = await worker.fetch(
       new Request("https://agents.example.com/__af/admin/ai/users?edit=1", {
         method: "POST",
-        headers: { "Cf-Access-Jwt-Assertion": token },
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
         body: "user=u1",
       }),
       adminEnv as never,
@@ -418,7 +420,7 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     const res = await worker.fetch(
       new Request("https://agents.example.com/__af/admin/ai/base", {
         method: "POST",
-        headers: { "Cf-Access-Jwt-Assertion": token },
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
         body: "gateway_id=gw1",
       }),
       makeEnv(undefined, aiProxyFetch, "alice@example.com") as never,
@@ -504,5 +506,169 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     );
     expect(res.status).toBe(503);
     expect(await res.text()).toContain("went to sleep after inactivity");
+  });
+
+  it("strips cf-access-*, x-sandbox-*, x-af-*, cf-container-target-port, authorization, and cookie in forwardAiAdmin (LOW-01)", async () => {
+    const seen: Request[] = [];
+    const aiProxyFetch = async (req: Request) => {
+      seen.push(req);
+      return new Response("ok");
+    };
+    const res = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/config", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "Cf-Access-Client-Id": "id",
+          "Cf-Access-Client-Secret": "secret",
+          "X-Sandbox-Key": "spoof",
+          "X-Sandbox-Surface": "code",
+          "X-AF-User": "attacker",
+          "X-AF-Admin": "0",
+          "X-AF-Admin-Prefix": "/evil",
+          "Cf-Container-Target-Port": "9999",
+          Authorization: "Bearer leak",
+          Cookie: "session=secret",
+          Origin: "https://agents.example.com",
+        },
+        body: "x=1",
+      }),
+      makeEnv(undefined, aiProxyFetch, "alice@example.com") as never,
+      {} as never,
+    );
+    expect(res.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    const h = seen[0].headers;
+    expect(h.get("cf-access-jwt-assertion")).toBeNull();
+    expect(h.get("cf-access-client-id")).toBeNull();
+    expect(h.get("cf-access-client-secret")).toBeNull();
+    expect(h.get("x-sandbox-key")).toBeNull();
+    expect(h.get("x-sandbox-surface")).toBeNull();
+    expect(h.get("x-af-user")).toBeNull();
+    expect(h.get("cf-container-target-port")).toBeNull();
+    expect(h.get("authorization")).toBeNull();
+    expect(h.get("cookie")).toBeNull();
+    expect(h.get("x-af-admin")).toBe("1");
+    expect(h.get("x-af-admin-prefix")).toBe("/__af/admin/ai");
+  });
+
+  it("prefers CSP header nonce over HTML body and resists attribute spoofing (LOW-03)", async () => {
+    const poisoned = '<!doctype html><html><head><meta name="x" content=\'<script nonce="spoof">\'>' +
+      '<script nonce="realHeadNonce">window.a=1;</script></head>' +
+      '<body><script nonce="bodyNonce">window.b=2;</script></body></html>';
+    expect(
+      injectCodeWatchdog(poisoned, "default-src 'self'; script-src 'self' 'nonce-headerNonce123+/='"),
+    ).toContain('<script nonce="headerNonce123+/=" src="/__af/code/watchdog.js"></script>');
+    expect(
+      injectCodeWatchdog(poisoned, "default-src 'nonce-defaultNonce99'"),
+    ).toContain('<script nonce="defaultNonce99" src="/__af/code/watchdog.js"></script>');
+    expect(
+      injectCodeWatchdog('<html><head><title>x</title></head><body><script nonce="bodyOnly">1</script></body></html>', null),
+    ).toContain('<script src="/__af/code/watchdog.js"></script>');
+
+    const env = makeEnv(async () => new Response(poisoned, {
+      status: 200,
+      headers: {
+        "content-type": "text/html; charset=utf-8",
+        "content-security-policy": "script-src 'nonce-cspWins42'",
+      },
+    }));
+    const res = await worker.fetch(
+      new Request("https://code.example.com/", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "text/html", "Sec-Fetch-Mode": "navigate" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(res.status).toBe(200);
+    expect(await res.text()).toContain('<script nonce="cspWins42" src="/__af/code/watchdog.js"></script>');
+  });
+
+  it("validates prefill email, reserved keys, prototype keys, and value length (MEDIUM-14)", async () => {
+    const kvStore = new Map<string, string>();
+    const env = {
+      ...makeEnv(undefined, undefined, "alice@example.com"),
+      CREDENTIALS_KV: {
+        put: async (k: string, v: string) => { kvStore.set(k, v); },
+        get: async (k: string) => kvStore.get(k) ?? null,
+      },
+    };
+    const putPrefill = (email: string, body: string) => worker.fetch(
+      new Request(`https://agents.example.com/__af/admin/prefill/${email}`, {
+        method: "PUT",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          "content-type": "application/json",
+          Origin: "https://agents.example.com",
+        },
+        body,
+      }),
+      env as never,
+      {} as never,
+    );
+
+    expect((await putPrefill("not-an-email", JSON.stringify({ OPENAI_API_KEY: "ok" }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify(["not", "object"]))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ PATH: "/evil" }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ LD_PRELOAD: "/evil.so" }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ HERMES_FOO: "1" }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ MASTER_KEY: "x" }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", '{"__proto__":"x"}')).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ OPENAI_API_KEY: "a".repeat(4097) }))).status).toBe(400);
+    expect((await putPrefill("bob@example.com", JSON.stringify({ OPENAI_API_KEY: "a\nb" }))).status).toBe(400);
+
+    const ok = await putPrefill("bob@example.com", JSON.stringify({
+      OPENAI_API_KEY: "sk-test",
+      ANTHROPIC_API_KEY: "sk-ant",
+      CF_KEY: "cf",
+      CLOUDFLARE_API_TOKEN: "tok",
+    }));
+    expect(ok.status).toBe(200);
+    expect(kvStore.size).toBe(1);
+  });
+
+  it("blocks cross-site and bare admin POST requests with CSRF middleware (MEDIUM-04 / HIGH-15)", async () => {
+    const aiProxyFetch = async () => new Response("ok");
+    const env = makeEnv(undefined, aiProxyFetch, "alice@example.com");
+
+    const bare = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/base", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token },
+        body: "gateway_id=gw1",
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(bare.status).toBe(403);
+
+    const crossSite = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/base", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Origin: "https://evil.example.com",
+          "X-Requested-With": "XMLHttpRequest",
+        },
+        body: "gateway_id=gw1",
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(crossSite.status).toBe(403);
+
+    const sameOrigin = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/base", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Origin: "https://agents.example.com",
+        },
+        body: "gateway_id=gw1",
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(sameOrigin.status).toBe(200);
   });
 });
