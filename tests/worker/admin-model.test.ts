@@ -69,13 +69,20 @@ describe("overrides", () => {
     expect(p.base_url).toBe("https://gateway.ai.cloudflare.com/v1/acct/eng/compat");
     expect(withGateway("https://other.example/v1", "eng")).toBe("https://other.example/v1");
   });
-  it("replace the model list, keeping what's known about a model", () => {
-    const [p] = applyOverride([provider()], { models: ["a", "c"] });
-    expect(p.models).toEqual({ a: { context_length: 10 }, c: {} });
-    expect(p.model).toBe("a");
-    expect(applyOverride([provider()], { models: ["c"] })[0].model).toBeUndefined();
+  it("rejects unsafe gateway IDs containing replacement tokens or path characters (INFO-06)", () => {
+    const url = "https://gateway.ai.cloudflare.com/v1/acct/default/compat";
+    for (const bad of ["$1", "$&", "../other", "a/b", ""]) {
+      expect(withGateway(url, bad)).toBe(url);
+    }
+    expect(withGateway(url, "valid_gw-123")).toBe("https://gateway.ai.cloudflare.com/v1/acct/valid_gw-123/compat");
+  });
+  it("sets the default model directly, even if not listed in entry.models", () => {
     expect(applyOverride([provider()], { default_model: "b" })[0].model).toBe("b");
-    expect(applyOverride([provider()], { default_model: "not-listed" })[0].model).toBe("a");
+    expect(applyOverride([provider()], { default_model: "not-listed" })[0].model).toBe("not-listed");
+    const legacy = { models: ["x"], default_model: "b" } as unknown as Parameters<typeof applyOverride>[1];
+    const [p] = applyOverride([provider()], legacy);
+    expect(p.model).toBe("b");
+    expect(p.models).toEqual({ a: { context_length: 10 }, b: {} });
   });
   it("leave entries alone when there are none", () => {
     expect(applyOverride([provider()], null)).toEqual([provider()]);

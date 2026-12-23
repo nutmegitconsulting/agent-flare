@@ -16,6 +16,22 @@ export interface Env {
    * The host/port live in the VPC Service definition, not here.
    */
   LOCAL_INFERENCE?: Fetcher;
+  /**
+   * Optional: curated AI Gateway proxy Worker (service binding).
+   * Bound = Hermes can reach it through the container's outbound intercept at
+   * http://ai.internal; unbound = no intercept is registered.
+   */
+  AI_PROXY?: Fetcher;
+  /**
+   * Optional: public-TLD hostname intercepted via container.interceptOutboundHttps()
+   * and routed to AI_PROXY. Default: "cf-aig-proxy.dev" (no public DNS).
+   */
+  AI_PROXY_HOSTNAME?: string;
+  /**
+   * Optional: secondary hostname for code-server / VS Code (e.g. "code.example.com").
+   * Requests to this hostname route directly to DEV_SANDBOX without waking AgentSandbox.
+   */
+  CODE_HOSTNAME?: string;
   /** Snapshots, indexes, templates and assignments. No secrets. */
   BACKUP_BUCKET: R2Bucket;
   /** Per-user secrets, always encrypted with MASTER_KEY. See secrets.ts. */
@@ -39,6 +55,17 @@ export interface Env {
   MASTER_KEY: string;
   /** Optional Worker secret: credential for api_token providers. */
   CLOUDFLARE_AI_API_TOKEN?: string;
+  /**
+   * Dev-only Worker secret: Cloudflare Access Service Token Client ID (common_name)
+   * allowed to authenticate as an isolated E2E test user (`svc-e2e-bot`).
+   * Never set in production.
+   */
+  DEV_SERVICE_TOKEN_ID?: string;
+  /**
+   * Dev-only guard flag: must be "1" (or running on localhost/127.0.0.1) for
+   * DEV_SERVICE_TOKEN_ID to be honored. Never set in production.
+   */
+  ALLOW_DEV_SERVICE_TOKEN?: string;
 
   /**
    * Local tests only. When ALLOW_TEST_JWKS is "1", Access keys come from TEST_JWKS instead of

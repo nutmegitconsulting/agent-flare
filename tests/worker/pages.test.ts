@@ -1,11 +1,14 @@
 import { describe, expect, it } from "vitest";
-import { capacityPage, parkedPage, startingPage } from "../../src/pages";
+import { capacityPage, codeParkedPage, codeStartingPage, launcherPage, parkedPage, startingPage } from "../../src/pages";
 
 const pages = {
   starting: startingPage({ state: "starting", step: "waking" }),
   failed: startingPage({ state: "failed", error: "<boom>" }),
   parked: parkedPage(),
   capacity: capacityPage(),
+  codeStarting: codeStartingPage("<step>"),
+  codeParked: codeParkedPage(),
+  launcher: launcherPage("<user@example.com>", "agents.example.com", "code.example.com"),
 };
 
 describe("waiting screens", () => {
@@ -17,5 +20,14 @@ describe("waiting screens", () => {
       expect(html).not.toContain("prefers-color-scheme");
     });
   }
-  it("still escapes an error", () => expect(pages.failed).not.toContain("<boom>"));
+  it("still escapes an error and dynamic fields", () => {
+    expect(pages.failed).not.toContain("<boom>");
+    expect(pages.codeStarting).not.toContain("<step>");
+    expect(pages.launcher).not.toContain("<user@example.com>");
+  });
+  it("codeParkedPage posts to /__af/code/wake and shows idle reason when provided", () => {
+    expect(pages.codeParked).toContain('action="/__af/code/wake"');
+    expect(pages.codeParked).toContain("Your VS Code sandbox is asleep");
+    expect(codeParkedPage("idle")).toContain("Your VS Code sandbox went to sleep after inactivity");
+  });
 });

@@ -2,24 +2,24 @@
  * Inference providers, delivered through config templates: what makes a user's first launch able to
  * answer without any setup.
  *
- * Validates a template's `providers` list and turns it into config.yaml `custom_providers` entries,
- * the .env values they read, and an ordered list of candidates. The container selects the first
- * candidate whose credential is present (af_state.py), because a listed provider isn't a selected one:
- * Hermes uses `model.provider`, and without it reports that no provider is connected.
+ * Validates a template's `providers` list and turns it into the .env credentials they read and an
+ * ordered list of first-boot candidates. Nothing is written into config.yaml from here (that file is
+ * the account's own document; see userconfig.ts). The container selects the first candidate whose
+ * credential is present (af_state.py), because a listed provider isn't a selected one: Hermes uses
+ * `model.provider`, and without it reports that no provider is connected.
  *
  * Credentials never go in the template:
  *
- * - `api_token`: the shared credential is the Worker secret CLOUDFLARE_AI_API_TOKEN. Requests are tagged
- *   with the gateway and the user through cf-aig-* headers.
- * - `user_env`: the value comes from .env: an admin prefill, the user's own value, or the template's
- *   `env` with "$NAME" reading a Worker secret.
+ * - `api_token`: the shared credential defaults to the Worker secret CLOUDFLARE_AI_API_TOKEN (or the
+ *   entry's `credential` secret) unless a role or user key is sealed in KV.
+ * - `user_env`: the value comes from .env: an admin key or prefill, the user's own value, or the
+ *   template's `env` with "$NAME" reading a Worker secret.
  */
 
+/** Optional metadata kept for template schema compatibility; renderProviders() does not write it to config.yaml. */
 export interface ProviderModelInfo {
   context_length?: number;
   max_length?: number;
-  /** Shown in the picker. Never sent to the API. */
-  name?: string;
 }
 
 export interface GatewayProviderEntry {
@@ -49,30 +49,6 @@ export interface ProviderCandidate {
   key_env: string;
 }
 
-export type ModelTier = "low" | "medium" | "high" | "premium";
-export type ModelTiers = Record<string, ModelTier>;
-/**
- * What each model costs, shown at the start of its name in Hermes's picker. Premium is for a model that costs far
- * more than the rest of the list.
- */
-export const TIER_MARKS: Record<ModelTier, string> = { low: "..$", medium: ".$$", high: "$$$", premium: "*$$$" };
-
-/**
- * The name a model has in the picker, such as "$$$ Claude Haiku 4.5 (200k)". A Hermes model alias maps it back to
- * the real ID, which is all the API ever sees. Workers AI models start with CF. The gaps are U+2800, a blank that
- * isn't whitespace: the webapp splits a pick on whitespace, and refuses a real space in a running session.
- */
-export function modelLabel(id: string, tier: ModelTier | undefined, info: ProviderModelInfo = {}): string {
-  const name = info.name?.trim() || id.split("/").pop()!.replace(/-/g, " ");
-  return [tier && TIER_MARKS[tier], id.startsWith("@cf/") && "CF", name, info.context_length && `(${contextText(info.context_length)})`]
-    .filter(Boolean).join(" ").replace(/\s+/g, "\u2800");
-}
-
-function contextText(tokens: number): string {
-  if (tokens >= 1_000_000) return `${Number((tokens / 1_000_000).toFixed(1))}M`;
-  return tokens >= 1000 ? `${Math.round(tokens / 1000)}k` : String(tokens);
-}
-
 const API_MODES = new Set(["chat_completions", "responses", "anthropic", "bedrock_converse", "auto"]);
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const NAME_RE = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -84,6 +60,16 @@ const BUILTIN_PROVIDER_NAMES = new Set([
 const CREDENTIAL_HEADER_RE = /authorization|api[-_]?key|token|secret|password/i;
 /** A header that carries a credential has to read it from .env: config.yaml is backed up to R2. */
 const ENV_REFERENCE_RE = /\$\{[A-Za-z_][A-Za-z0-9_]*\}/;
+
+function isAllowedProviderUrl(raw: string): boolean {
+  if (/^https:\/\//.test(raw)) return true;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "http:" && u.hostname.endsWith(".internal") && u.hostname.length > ".internal".length;
+  } catch {
+    return false;
+  }
+}
 
 export function validateProviders(
   data: unknown,
@@ -104,8 +90,8 @@ export function validateProviders(
     if (e.mode !== "api_token" && e.mode !== "user_env") {
       return { ok: false, error: `${at}.mode must be "api_token" or "user_env"` };
     }
-    if (typeof e.base_url !== "string" || !/^https:\/\//.test(e.base_url)) {
-      return { ok: false, error: `${at}.base_url must be an https:// URL` };
+    if (typeof e.base_url !== "string" || !isAllowedProviderUrl(e.base_url)) {
+      return { ok: false, error: `${at}.base_url must be an https:// URL or http://*.internal URL` };
     }
     if (typeof e.key_env !== "string" || !ENV_VAR_RE.test(e.key_env)) {
       return { ok: false, error: `${at}.key_env must be a valid env var name` };
@@ -137,11 +123,6 @@ export function validateProviders(
     if (typeof e.models !== "object" || e.models === null || Array.isArray(e.models) ||
         Object.keys(e.models).length === 0) {
       return { ok: false, error: `${at}.models must be a non-empty object` };
-    }
-    for (const [id, info] of Object.entries(e.models)) {
-      if (info?.name !== undefined && (typeof info.name !== "string" || !/^[\w .+()-]{1,64}$/.test(info.name))) {
-        return { ok: false, error: `${at}.models "${id}" name must be up to 64 letters, digits, spaces and . + ( ) - _` };
-      }
     }
     if (e.model !== undefined && !(e.model in e.models) && e.discover_models !== true) {
       return { ok: false, error: `${at}.model "${e.model}" is not in models` };

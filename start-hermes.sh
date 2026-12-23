@@ -21,6 +21,23 @@ while [ ! -f "$READY_FILE" ]; do
     sleep 0.25
 done
 
+# Trust Cloudflare's ephemeral outbound-HTTPS interception CA if mounted.
+if [ -s /etc/cloudflare/certs/cloudflare-containers-ca.crt ]; then
+    cp /etc/cloudflare/certs/cloudflare-containers-ca.crt /usr/local/share/ca-certificates/cloudflare-container.crt
+    update-ca-certificates >/dev/null 2>&1 || true
+    export NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt
+    export SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
+    export REQUESTS_CA_BUNDLE=/etc/ssl/certs/ca-certificates.crt
+fi
+
+# Export CF_DEV_SANDBOX_URL globally so all Hermes profiles (including ones created mid-session) inherit it.
+if [ -f /home/hermes/.hermes/.env ]; then
+    cf_dev_url=$(grep -E '^CF_DEV_SANDBOX_URL=' /home/hermes/.hermes/.env | tail -n 1 | cut -d= -f2-)
+    if [ -n "$cf_dev_url" ]; then
+        export CF_DEV_SANDBOX_URL="$cf_dev_url"
+    fi
+fi
+
 # Hermes expects a supervisor: it exits to restart itself, and can crash. The webapp must come back
 # without the container having to restart, or every request fails until someone stops it.
 child=""

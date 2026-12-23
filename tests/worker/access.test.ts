@@ -65,8 +65,32 @@ describe("verifyAccessJwt", () => {
   });
 
   it("rejects service tokens, which have no user", async () => {
-    await expect(verifyAccessJwt(await sign({ ...good(), sub: "", email: undefined }), config()))
+    await expect(verifyAccessJwt(await sign({ ...good(), sub: "", email: undefined, common_name: "svc-id.access" }), config()))
       .rejects.toThrow("no user identity");
+  });
+
+  it("allows an allowlisted dev service token only when allowDevServiceToken is true and devServiceTokenId matches common_name", async () => {
+    const svcClaims = { iss: ISS, aud: [AUD], sub: "", common_name: "dev-e2e-client.access", exp: Math.floor(Date.now() / 1000) + 600 };
+    const unguardedCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access" };
+    await expect(verifyAccessJwt(await sign(svcClaims), unguardedCfg))
+      .rejects.toThrow("no user identity");
+    await expect(verifyAccessJwt(await sign(svcClaims), { ...unguardedCfg, allowDevServiceToken: false }))
+      .rejects.toThrow("no user identity");
+
+    const devCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access", allowDevServiceToken: true };
+
+    const identity = await verifyAccessJwt(await sign(svcClaims), devCfg);
+    expect(identity).toMatchObject({ sub: "svc-e2e-bot", email: "e2e-bot@dev.local", issuer: ISS });
+
+    await expect(verifyAccessJwt(await sign({ ...svcClaims, common_name: "other-client.access" }), devCfg))
+      .rejects.toThrow("no user identity");
+
+    await expect(verifyAccessJwt(await sign({ ...svcClaims, aud: ["wrong-aud"] }), devCfg))
+      .rejects.toThrow("audience");
+
+    const other = await generate();
+    await expect(verifyAccessJwt(await sign(svcClaims, undefined, other.privateKey), devCfg))
+      .rejects.toThrow("invalid signature");
   });
 
   it("refuses to run unconfigured", async () => {
@@ -89,5 +113,16 @@ describe("verifyAccessJwt", () => {
     const a = await verifyAccessJwt(await sign({ ...good(), sub: "a", email: "sam@one.com" }), config());
     const b = await verifyAccessJwt(await sign({ ...good(), sub: "b", email: "sam@two.com" }), config());
     expect(a.sub).not.toBe(b.sub);
+  });
+
+  it("supports comma-separated ACCESS_AUD_TAG values", async () => {
+    const multi = { teamDomain: TEAM, audience: "aud-1, aud-2 , aud-3", jwksJson: jwks };
+    const id1 = await verifyAccessJwt(await sign({ ...good(), aud: ["aud-1"] }), multi);
+    const id2 = await verifyAccessJwt(await sign({ ...good(), aud: ["aud-2"] }), multi);
+    expect(id1.sub).toBe("user-1");
+    expect(id2.sub).toBe("user-1");
+    await expect(verifyAccessJwt(await sign({ ...good(), aud: ["aud-other"] }), multi)).rejects.toThrow("audience");
+    await expect(verifyAccessJwt(await sign(good()), { teamDomain: TEAM, audience: " , ", jwksJson: jwks }))
+      .rejects.toThrow("configured");
   });
 });
