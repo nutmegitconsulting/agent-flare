@@ -2,19 +2,21 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { chooseTheme, contrastWarnings, customCookie, CUSTOM_FIELDS, DEFAULT_THEME, THEME_NAMES, themeCookie, themeFromCookies, THEMES, validateCustom, type Theme, type ThemeName } from "./themes";
 /**
  * The admin screens. Server-rendered, with no script. They are mounted behind the same checks as every admin
- * route: the Worker's Access JWT verification and ADMIN_EMAILS. Cross-site writes are refused by a WAF rule. ADMIN_EMAILS
+ * route: the Worker's Access JWT verification and ADMIN_EMAILS. Mutating routes enforce in-Worker
+ * same-origin CSRF checks, with a Cloudflare WAF rule as defense-in-depth. ADMIN_EMAILS
  * is a Worker var, and nothing here can change it, so an admin can't lose access through these screens.
  *
- * A role is a template; assigning one is an entry in assignments.users. Roles set which models appear in the
- * picker and the default. They make things easy, and they aren't access limits.
+ * A role is a template; assigning one is an entry in assignments.users. Roles supply provider credentials,
+ * .env values, a first-boot default model, and an optional seed config.yaml; picker models live in config.yaml.
+ * They make things easy, and they aren't access limits.
  *
  * Keys are write-only. Nothing here reads a value: screens show only where a key comes from and when it changed.
  */
 import type { Context, Hono } from "hono";
 import type { AccessIdentity } from "./access";
 import {
-  bootKeyStatuses, clearEnvValue, clearProviderKey, ENV_NAME_RE, envStatuses, keyStatuses, setEnvValue, setProviderKey,
-  type EnvScope, type KeyScope, type KeyStatus,
+  bootKeyStatuses, clearEnvValue, clearProviderKey, envStatuses, keyStatuses, setEnvValue, setProviderKey,
+  validateEnvName, type EnvScope, type KeyScope, type KeyStatus,
 } from "./credentials";
 import { configFingerprint, overrideKey, resolveEffective, type Effective, type UserOverride } from "./effective";
 import type { Env } from "./env";
@@ -22,10 +24,10 @@ import { escapeHtml as e } from "./pages";
 import { backupKey, getIndex, type BackupEntry } from "./persistence";
 import { awakeCount, loadSettings, saveSettings } from "./settings";
 import { parseLeaseHours } from "./lease";
-import { TIER_MARKS, validateProviders, type GatewayProviderEntry, type ModelTier, type ModelTiers } from "./providers";
+import { validateProviders, type GatewayProviderEntry } from "./providers";
 import type { AgentSandbox } from "./sandbox";
 import { checkConfigText, loadBaseConfig, loadRoleConfig, loadUserConfig, saveBaseConfig, saveRoleConfig } from "./userconfig";
-import { loadAssignments, loadTiers, templateSecrets, TIERS_KEY, type Assignments, type TemplateDefinition } from "./templates";
+import { loadAssignments, templateSecrets, type Assignments, type TemplateDefinition } from "./templates";
 
 type Vars = { identity: AccessIdentity; jwt: string };
 type App = Hono<{ Bindings: Env; Variables: Vars }>;
@@ -38,16 +40,6 @@ const GATEWAY_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 const MODEL_RE = /^[A-Za-z0-9@][A-Za-z0-9@._:/+-]{0,127}$/;
 const AUDIT_PREFIX = "audit/";
 const MAX_KEY_LENGTH = 4096;
-/** What a line of models may start with. */
-const MARK_INPUT = Object.fromEntries(Object.entries(TIER_MARKS).map(([tier, mark]) => [mark, tier as ModelTier]));
-
-function splitMark(line: string): { tier?: ModelTier; rest: string } {
-  const [first, ...rest] = line.split(/\s+/);
-  const tier = MARK_INPUT[first];
-  return tier && rest.length ? { tier, rest: rest.join(" ") } : { rest: line };
-}
-
-const mark = (tiers: ModelTiers, id: string) => (tiers[id] ? `${TIER_MARKS[tiers[id]]} ` : "");
 
 // ---------------------------------------------------------------------------
 // Audit: one new object per change, never rewritten. Holds names and fields, never a value of a key.
@@ -112,7 +104,7 @@ export function page(title: string, body: string, status = 200): Response {
   :focus-visible { outline:2px solid var(--link); outline-offset:2px; }
   @media (pointer:coarse), (max-width:40rem) { input,select,button,nav a { min-height:44px; } }
 </style></head><body>
-<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/audit">Audit</a>${themeForm(context.name, context.path)}</nav>
+<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/audit">Audit</a><a href="/__af/admin/ai">AI Proxy</a>${themeForm(context.name, context.path)}</nav>
 <h1>${e(title)}</h1>${body}</body></html>`, {
     status,
     headers: {
@@ -189,7 +181,6 @@ interface UserView {
   backups: number;
   effective: Effective | null;
   keys: Record<string, KeyStatus>;
-  tiers: ModelTiers;
   pending: boolean;
 }
 
@@ -197,13 +188,12 @@ async function readUser(c: Ctx, sandboxFor: SandboxFor, sub: string): Promise<Us
   const details = await sandboxFor(c.env, sub).describe();
   const backups = (await getIndex(c.env.BACKUP_BUCKET, sub).catch(() => [])).length;
   const email = details.identity;
-  if (!email) return { sub, email, details, backups, effective: null, keys: {}, tiers: {}, pending: false };
+  if (!email) return { sub, email, details, backups, effective: null, keys: {}, pending: false };
   const effective = await resolveEffective(c.env.BACKUP_BUCKET, email, details.groups ?? [], templateSecrets(c.env));
   const keys = await keyStatuses(c.env, email, effective.role, effective.providers);
-  const tiers = await loadTiers(c.env.BACKUP_BUCKET);
   const applied = (details.config as { fingerprint?: string } | null)?.fingerprint;
   const bootKeys = await bootKeyStatuses(c.env, email, effective.role, effective.providers);
-  return { sub, email, details, backups, effective, keys, tiers, pending: !!applied && applied !== await configFingerprint(effective, bootKeys, tiers) };
+  return { sub, email, details, backups, effective, keys, pending: !!applied && applied !== await configFingerprint(effective, bootKeys) };
 }
 
 const minutesFrom = (at: number | null | undefined) => (at ? `${Math.max(0, Math.ceil((at - Date.now()) / 60_000))} min` : "unknown");
@@ -238,11 +228,6 @@ const SOURCE_TEXT: Record<Effective["source"], string> = {
   assignment: "group, domain or default assignment",
   none: "nothing assigned",
 };
-
-function modelList(provider: GatewayProviderEntry, tiers: ModelTiers): string {
-  const selected = provider.model ?? Object.keys(provider.models)[0];
-  return `<ul>${Object.keys(provider.models).map((m) => `<li><code>${e(mark(tiers, m))}${e(m)}</code>${m === selected ? " <span class=muted>(default)</span>" : ""}</li>`).join("")}</ul>`;
-}
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -314,7 +299,7 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const assigned = Object.entries(assignments?.users ?? {}).find(([k]) => k.toLowerCase() === user.email!.toLowerCase())?.[1];
     const providers = eff.providers.map((p) => `<h3><code>${e(p.name)}</code></h3>
       <p>Gateway: <code>${e(p.gateway_id ?? "none")}</code>. Key: ${keyText(user.keys[p.name])}</p>
-      <p>Models in the picker:</p>${modelList(p, user.tiers)}
+      <p>First-boot default model: <code>${e(p.model ?? Object.keys(p.models)[0] ?? "none")}</code>. Models shown in the picker are configured in <a href="${base}/config">config.yaml</a>.</p>
       <form method="post" action="${base}/key"><input type="hidden" name="provider" value="${e(p.name)}">
         <label for="key-${e(p.name)}">New key for this user only</label>
         <input id="key-${e(p.name)}" type="password" name="value" autocomplete="off">
@@ -361,14 +346,13 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
         <label for="o-role">Role, ahead of any assignment</label>
         <select id="o-role" name="role">${roleOptions(roles, override.role, "None")}</select>
         <label for="o-gw">Gateway name</label><input id="o-gw" type="text" name="gateway_id" value="${e(override.gateway_id ?? "")}">
-        <label for="o-models">Models in the picker, one per line</label>
-        <textarea id="o-models" name="models" rows="5">${e((override.models ?? []).join("\n"))}</textarea>
         <label for="o-default">Default model</label><input id="o-default" type="text" name="default_model" value="${e(override.default_model ?? "")}">
+        <p class="muted">Used only if the user hasn't picked one; to change models in the picker, edit <a href="${base}/config">config.yaml</a>.</p>
         <br><button>Save overrides</button></form>
 
       <h2>When changes take effect</h2>
       <p>Every change on this page applies at this user's next boot: when their container wakes after sleeping, or when you apply it below. A running container doesn't change until then.</p>
-      <p>A default model applies only if the user hasn't picked their own. Their conversations, files and their own settings stay as they are. A model list and default make choosing easy, and they aren't access limits.</p>
+      <p>A default model applies only if the user hasn't picked their own. Their conversations, files and their own settings stay as they are. A default model makes first launch easy, and isn't an access limit.</p>
       <form method="post" action="${base}/apply"><button>Apply now: save a snapshot, then restart on next visit</button></form>
       <p class="muted">If the snapshot fails, the container stays up and nothing changes. This ends any turn in progress.</p>`);
   });
@@ -451,15 +435,12 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const role = String(body.role ?? "").trim();
     const gateway_id = String(body.gateway_id ?? "").trim();
     const default_model = String(body.default_model ?? "").trim();
-    const models = String(body.models ?? "").split("\n").map((m) => splitMark(m.trim()).rest).filter(Boolean);
     if (role && !(await readDefinition(c.env.BACKUP_BUCKET, role))) return problem("That role doesn't exist.", back);
     if (gateway_id && !GATEWAY_RE.test(gateway_id)) return problem("Gateway names are letters, digits, dashes and underscores.", back);
-    const badModel = [...models, ...(default_model ? [default_model] : [])].find((m) => !MODEL_RE.test(m));
-    if (badModel) return problem(`That isn't a model ID: ${badModel}`, back);
-    if (default_model && models.length && !models.includes(default_model)) return problem("The default model has to be in the list.", back);
+    if (default_model && !MODEL_RE.test(default_model)) return problem(`That isn't a model ID: ${default_model}`, back);
     const override: UserOverride = {
       ...(role ? { role } : {}), ...(gateway_id ? { gateway_id } : {}),
-      ...(models.length ? { models } : {}), ...(default_model ? { default_model } : {}),
+      ...(default_model ? { default_model } : {}),
     };
     if (Object.keys(override).length) await c.env.BACKUP_BUCKET.put(overrideKey(email), JSON.stringify(override));
     else await c.env.BACKUP_BUCKET.delete(overrideKey(email));
@@ -562,12 +543,12 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const rows = await Promise.all(roles.map(async (r) => {
       const definition = await readDefinition(c.env.BACKUP_BUCKET, r);
       const providers = Array.isArray(definition?.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
-      const count = providers.reduce((n, p) => n + Object.keys(p.models ?? {}).length, 0);
+      const defaultModel = providers[0]?.model ?? Object.keys(providers[0]?.models ?? {})[0] ?? "none";
       const people = Object.entries(assignments.users ?? {}).filter(([, t]) => t === r).map(([u]) => u);
-      return `<tr><td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td><td>${count}</td><td>${e(people.join(", ") || "none")}</td></tr>`;
+      return `<tr><td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td><td><code>${e(defaultModel)}</code></td><td>${e(people.join(", ") || "none")}</td></tr>`;
     }));
-    return page("Roles", `<p class="muted">A role sets which models people see in the picker, their default and the provider settings. Roles make choosing easy; they don't limit access. The provider key is readable by each user's agent, so anyone can reach what that key allows.</p>
-      <div class="scroll"><table><tr><th>Role</th><th>Models</th><th>Assigned people</th></tr>${rows.join("") || `<tr><td colspan="3" class="muted">No roles yet.</td></tr>`}</table></div>
+    return page("Roles", `<p class="muted">A role manages provider keys, a first-boot default model, and an optional seed config.yaml (models shown in the picker come from config.yaml). Roles make setup easy; they don't limit access. The provider key is readable by each user's agent, so anyone can reach what that key allows.</p>
+      <div class="scroll"><table><tr><th>Role</th><th>Default model</th><th>Assigned people</th></tr>${rows.join("") || `<tr><td colspan="3" class="muted">No roles yet.</td></tr>`}</table></div>
       <p>Everyone else gets: <code>${e(assignments.default ?? "nothing")}</code>.</p>
       <p><a href="/__af/admin/base-config">Edit the base config.yaml</a>: what a new account starts with when its role has no config.yaml, or it has no role.</p>
       <h2>Create a role</h2>
@@ -647,8 +628,6 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const providers = Array.isArray(definition?.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
     const provider = providers[0];
     const statuses = provider ? await keyStatuses(c.env, "", role, [provider]) : {};
-    const tiers = await loadTiers(c.env.BACKUP_BUCKET);
-    const lines = provider ? Object.entries(provider.models ?? {}).map(([m, i]) => `${mark(tiers, m)}${m}${i.context_length ? ` ${i.context_length}${i.name ? ` ${i.name}` : ""}` : ""}`).join("\n") : "";
     const base = `/__af/admin/roles/${encodeURIComponent(role)}`;
     return page(`Role: ${role}`, `
       ${definition ? "" : `<p class="muted">New role. It's created when you save.</p>`}
@@ -663,10 +642,8 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
         <label for="p-cred">Worker secret to use if no key is set below</label>
         <input id="p-cred" type="text" name="credential" value="${e(provider?.credential ?? "")}" placeholder="CLOUDFLARE_AI_API_TOKEN">
         <label for="p-env">Variable name in the user's .env</label><input id="p-env" type="text" name="key_env" value="${e(provider?.key_env ?? "")}">
-        <label for="p-models">Models in the picker, one per line, as <code>mark model-id context-length display name</code>. Only the model ID is required, and a display name needs a context length before it. For example: <code>$$$ anthropic/claude-haiku-4-5 200000 Claude Haiku 4.5</code></label>
-        <textarea id="p-models" name="models" rows="12">${e(lines)}</textarea>
         <label for="p-default">Default model</label><input id="p-default" type="text" name="model" value="${e(provider?.model ?? "")}">
-        <p class="muted">Marks: <code>${e(TIER_MARKS.low)}</code> low, <code>${e(TIER_MARKS.medium)}</code> medium, <code>${e(TIER_MARKS.high)}</code> high, <code>${e(TIER_MARKS.premium)}</code> far above the rest. They show the model's cost, at the start of its name in the picker, which reads like <code>$$$ Claude Haiku 4.5 (200k)</code>. Models whose ID starts <code>@cf/</code> also get <code>CF</code>. Without a display name, the name comes from the ID. Only the ID goes to the API. A model has one mark across all roles, so changing it here changes it everywhere.</p>
+        <p class="muted">Used only on first boot if the user has no model chosen. Models shown in the picker come from <a href="${base}/config">the role's config.yaml</a>.</p>
         <button>Save role</button></form>
       ${provider ? `<h2>Key for this role</h2><p>${keyText(statuses[provider.name])}</p>
       <form method="post" action="${base}/key"><input type="hidden" name="provider" value="${e(provider.name)}">
@@ -685,40 +662,28 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     if (!ROLE_RE.test(role)) return problem("Role names are letters, digits, dashes and underscores.", "/__af/admin/roles");
     const body = await c.req.parseBody();
     const field = (name: string) => String(body[name] ?? "").trim();
-    const models: GatewayProviderEntry["models"] = {};
-    const marked: ModelTiers = {};
-    for (const line of field("models").split("\n").map((l) => l.trim()).filter(Boolean)) {
-      const { tier, rest } = splitMark(line);
-      const [id, length, ...name] = rest.split(/\s+/);
-      if (tier) marked[id] = tier;
-      if (!MODEL_RE.test(id)) return problem(`That isn't a model ID: ${id}`, back);
-      if (length && !/^\d{1,9}$/.test(length)) return problem(`That isn't a context length: ${length}`, back);
-      models[id] = { ...(length ? { context_length: Number(length) } : {}), ...(name.length ? { name: name.join(" ") } : {}) };
-    }
+    const model = field("model");
+    if (model && !MODEL_RE.test(model)) return problem(`That isn't a model ID: ${model}`, back);
     const definition = (await readDefinition(c.env.BACKUP_BUCKET, role)) ?? {};
     const existing = Array.isArray(definition.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
     const previous = existing[0];
-    for (const id of Object.keys(models)) {
-      const info = previous?.models?.[id];
-      if (info) models[id] = { ...info, ...models[id] };
-    }
+    const models: GatewayProviderEntry["models"] = {
+      ...(previous?.models ?? {}),
+      ...(model ? { [model]: previous?.models?.[model] ?? {} } : {}),
+    };
+    if (!model && !Object.keys(models).length) return problem("Enter a default model.", back);
     const entry = {
       ...previous,
       name: field("name"), mode: field("mode"), base_url: field("base_url"), key_env: field("key_env"), models,
-      gateway_id: field("gateway_id") || undefined, credential: field("credential") || undefined, model: field("model") || undefined,
+      gateway_id: field("gateway_id") || undefined, credential: field("credential") || undefined, model: model || undefined,
       api_mode: previous?.api_mode ?? "chat_completions",
     };
     const parsed = validateProviders([entry, ...existing.slice(1)]);
     if (!parsed.ok) return problem(parsed.error.replace(/^entry\[0\]\./, ""), back);
     if (/YOUR_[A-Z0-9_]+/.test(JSON.stringify(entry))) return problem("Replace the YOUR_ placeholders first.", back);
     await c.env.BACKUP_BUCKET.put(`templates/${role}/template.json`, JSON.stringify({ ...definition, providers: parsed.entries }, null, 2));
-    const tiers = await loadTiers(c.env.BACKUP_BUCKET);
-    if (Object.entries(marked).some(([id, tier]) => tiers[id] !== tier)) {
-      await c.env.BACKUP_BUCKET.put(TIERS_KEY, JSON.stringify({ ...tiers, ...marked }, null, 2));
-      await audit(c, "tiers.save", role, { ...marked });
-    }
     await audit(c, "role.save", role, {
-      provider: entry.name, gateway: entry.gateway_id, models: Object.keys(models), default: entry.model, credential: entry.credential, mode: entry.mode,
+      provider: entry.name, gateway: entry.gateway_id, default: entry.model,
     });
     return seeOther(back);
   });
@@ -769,7 +734,8 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
   async function saveEnv(c: Ctx, scope: EnvScope, target: string, back: string): Promise<Response> {
     const body = await c.req.parseBody();
     const name = String(body.name ?? "").trim();
-    if (!ENV_NAME_RE.test(name)) return problem("A variable name is letters, digits and underscores, and doesn't start with a digit.", back);
+    const nameError = validateEnvName(name);
+    if (nameError) return problem(nameError, back);
     if (body.action === "clear") {
       await clearEnvValue(c.env, scope, name);
       await audit(c, "env.clear", target, { scope: scope.kind, name });

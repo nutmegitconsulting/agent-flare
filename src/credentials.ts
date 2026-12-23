@@ -83,6 +83,34 @@ export async function resolveProviderKey(
 export type EnvScope = { kind: "base" } | { kind: "user"; email: string };
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 
+const DANGEROUS_ENV_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const RESERVED_ENV_NAMES = new Set([
+  "PATH", "HOME", "USER", "SHELL", "PWD", "IFS", "ENV", "BASH_ENV",
+  "NODE_OPTIONS", "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
+  "MASTER_KEY", "CF_DEV_SANDBOX_URL", "UV_NO_CONFIG", "UV_PYTHON_INSTALL_DIR",
+  "UV_PYTHON_BIN_DIR", "AF_SANDBOX_RELAY_URL", "AF_CODE_USER_DATA_DIR",
+  "AI_PROXY_HOSTNAME", "PLAYWRIGHT_BROWSERS_PATH", "NODE_PATH",
+]);
+const RESERVED_ENV_PREFIXES = ["LD_", "DYLD_", "PYTHON", "HERMES_", "CF_ACCESS_"];
+
+/** Returns an error message when an env variable name is invalid or reserved, else null. */
+export function validateEnvName(name: string): string | null {
+  if (!ENV_NAME_RE.test(name)) {
+    return "A variable name is letters, digits and underscores, and doesn't start with a digit.";
+  }
+  if (DANGEROUS_ENV_KEYS.has(name)) {
+    return `Variable name "${name}" is not allowed.`;
+  }
+  if (RESERVED_ENV_NAMES.has(name)) {
+    return `Variable name "${name}" is reserved.`;
+  }
+  const prefix = RESERVED_ENV_PREFIXES.find((p) => name.startsWith(p));
+  if (prefix) {
+    return `Variable names starting with "${prefix}" are reserved.`;
+  }
+  return null;
+}
+
 const envPrefix = (scope: EnvScope) =>
   scope.kind === "base" ? "sealed:env:base:" : `sealed:env:user:${scope.email.toLowerCase()}:`;
 

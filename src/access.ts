@@ -19,6 +19,10 @@ export interface AccessConfig {
   audience: string;
   /** Test seam: the JWKS as JSON instead of fetching it. See ALLOW_TEST_JWKS in env.ts. */
   jwksJson?: string;
+  /** Dev-only: allowlisted Cloudflare Access Service Token Client ID (common_name). Never set in prod. */
+  devServiceTokenId?: string;
+  /** Dev-only: must be explicitly true to honor devServiceTokenId. Never set in prod. */
+  allowDevServiceToken?: boolean;
   fetcher?: typeof fetch;
   now?: () => number;
 }
@@ -60,7 +64,8 @@ async function loadKeys(config: AccessConfig, issuer: string, refresh: boolean):
 export async function verifyAccessJwt(token: string, config: AccessConfig): Promise<AccessIdentity> {
   const parts = token.split(".");
   if (parts.length !== 3) throw new AccessError("malformed token");
-  if (!config.teamDomain || !config.audience) {
+  const allowedAudiences = (config.audience ?? "").split(",").map((a) => a.trim()).filter(Boolean);
+  if (!config.teamDomain || allowedAudiences.length === 0) {
     throw new AccessError("ACCESS_TEAM_DOMAIN and ACCESS_AUD_TAG must be configured");
   }
   const issuer = `https://${config.teamDomain.replace(/^https?:\/\//, "").replace(/\/+$/, "")}`;
@@ -68,7 +73,7 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   let header: { alg?: string; kid?: string };
   let claims: {
     iss?: string; aud?: string | string[]; sub?: string; email?: string; name?: string;
-    exp?: number; nbf?: number;
+    common_name?: string; exp?: number; nbf?: number;
   };
   try {
     header = decodePart(parts[0]);
@@ -98,12 +103,26 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
   // Claims are only meaningful once the signature holds.
   if (claims.iss !== issuer) throw new AccessError("wrong issuer");
   const audiences = Array.isArray(claims.aud) ? claims.aud : [claims.aud];
-  if (!audiences.includes(config.audience)) throw new AccessError("wrong audience");
+  if (!audiences.some((a) => typeof a === "string" && allowedAudiences.includes(a))) {
+    throw new AccessError("wrong audience");
+  }
   const now = Math.floor((config.now ?? Date.now)() / 1000);
   if (typeof claims.exp !== "number" || claims.exp + CLOCK_SKEW_SECONDS < now) throw new AccessError("expired");
   if (typeof claims.nbf === "number" && claims.nbf - CLOCK_SKEW_SECONDS > now) throw new AccessError("not yet valid");
-  // Service tokens have an empty sub. They have no user, so they get no container.
-  if (!claims.sub || !claims.email) throw new AccessError("token has no user identity");
+  // Service tokens have an empty sub. They have no user, so they get no container —
+  // except when an explicit dev-only service token Client ID is allowlisted for E2E tests.
+  if (!claims.sub || !claims.email) {
+    const allowedServiceToken = config.allowDevServiceToken === true ? config.devServiceTokenId?.trim() : undefined;
+    if (allowedServiceToken && claims.common_name && claims.common_name === allowedServiceToken) {
+      return {
+        sub: "svc-e2e-bot",
+        email: "e2e-bot@dev.local",
+        name: "Dev E2E Service Token",
+        issuer,
+      };
+    }
+    throw new AccessError("token has no user identity");
+  }
 
   return { sub: claims.sub, email: claims.email.toLowerCase(), name: claims.name, issuer };
 }

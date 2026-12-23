@@ -7,7 +7,7 @@
  *
  * Non-secret only. R2 holds no key values; those are sealed in KV (see credentials.ts).
  */
-import type { GatewayProviderEntry, ModelTiers } from "./providers";
+import type { GatewayProviderEntry } from "./providers";
 import { loadAssignments, loadTemplate, pickTemplate, type ResolvedTemplate } from "./templates";
 
 export interface UserOverride {
@@ -15,8 +15,6 @@ export interface UserOverride {
   role?: string;
   /** Gateway for this user's api_token providers. */
   gateway_id?: string;
-  /** Replaces the role's list of models shown in the picker. */
-  models?: string[];
   /** Model selected for this user, until they choose another. */
   default_model?: string;
 }
@@ -38,9 +36,15 @@ export async function loadOverride(bucket: R2Bucket, email: string): Promise<Use
   return object ? ((await object.json()) as UserOverride) : null;
 }
 
+const GATEWAY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 /** A gateway ID also sits in the path of an AI Gateway URL, and the two must match. */
 export function withGateway(baseUrl: string, gateway: string): string {
-  return baseUrl.replace(/^(https:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/)[^/]+/, `$1${gateway}`);
+  if (!GATEWAY_ID_RE.test(gateway)) return baseUrl;
+  return baseUrl.replace(
+    /^(https:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/)[^/]+/,
+    (_m, prefix: string) => `${prefix}${gateway}`,
+  );
 }
 
 export function applyOverride(entries: GatewayProviderEntry[], override: UserOverride | null): GatewayProviderEntry[] {
@@ -51,11 +55,7 @@ export function applyOverride(entries: GatewayProviderEntry[], override: UserOve
       next.gateway_id = override.gateway_id;
       next.base_url = withGateway(entry.base_url, override.gateway_id);
     }
-    if (override.models?.length) {
-      next.models = Object.fromEntries(override.models.map((id) => [id, entry.models[id] ?? {}]));
-      if (next.model && !override.models.includes(next.model)) next.model = undefined;
-    }
-    if (override.default_model && override.default_model in next.models) next.model = override.default_model;
+    if (override.default_model) next.model = override.default_model;
     return next;
   });
 }
@@ -80,12 +80,10 @@ export async function resolveEffective(
 }
 
 /** Changes when something that only applies at boot changes. Holds no secret values. */
-export async function configFingerprint(effective: Effective, keys: unknown = null, tiers: ModelTiers = {}): Promise<string> {
+export async function configFingerprint(effective: Effective, keys: unknown = null): Promise<string> {
   const t = effective.template;
-  const shown = effective.providers.flatMap((p) => Object.keys(p.models)).sort().map((id) => [id, tiers[id] ?? null]);
   const text = JSON.stringify({
     keys,
-    tiers: shown,
     role: effective.role,
     providers: effective.providers,
     defaults: t?.configDefaults ?? null,

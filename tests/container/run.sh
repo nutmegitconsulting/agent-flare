@@ -44,11 +44,7 @@ J
 PLATFORM='"webapp":{"enabled":true,"host":"0.0.0.0","port":9120,"public_url":"https://agents.example.com"},
  "dashboard":{"trusted_proxies":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16","100.64.0.0/10","127.0.0.1","::1","fc00::/7"]}'
 PROVIDER='"custom_providers":[{"name":"team-gateway","base_url":"http://127.0.0.1:9555/v1","key_env":"TEAM_KEY","api_mode":"chat_completions",
- "discover_models":false,"extra_headers":{"cf-aig-gateway-id":"slug","cf-aig-metadata":"{\"user\":\"alice@example.com\"}"},"models":{"m1":{"context_length":64000},"..$⠀CF⠀Gemma⠀4⠀(64k)":{"context_length":64000},".$$⠀CF⠀Qwen⠀3⠀(64k)":{"context_length":64000},"$$$⠀CF⠀GLM⠀5⠀(64k)":{"context_length":64000},"*$$$⠀Claude⠀5⠀(64k)":{"context_length":64000}}}],
- "model_aliases":{"..$⠀CF⠀Gemma⠀4⠀(64k)":{"model":"@cf/google/gemma-4","provider":"team-gateway","base_url":"http://127.0.0.1:9555/v1"},
-  ".$$⠀CF⠀Qwen⠀3⠀(64k)":{"model":"@cf/qwen/qwen-3","provider":"team-gateway","base_url":"http://127.0.0.1:9555/v1"},
-  "$$$⠀CF⠀GLM⠀5⠀(64k)":{"model":"@cf/zai-org/glm-5","provider":"team-gateway","base_url":"http://127.0.0.1:9555/v1"},
-  "*$$$⠀Claude⠀5⠀(64k)":{"model":"anthropic/claude-5","provider":"team-gateway","base_url":"http://127.0.0.1:9555/v1"}}'
+ "discover_models":false,"extra_headers":{"cf-aig-gateway-id":"slug","cf-aig-metadata":"{\"user\":\"alice@example.com\"}"},"models":{"m1":{"context_length":64000}}}]'
 CANDIDATES='"provider_candidates":[{"provider":"team-gateway","model":"m1","key_env":"TEAM_KEY"}]'
 # The account's config.yaml travels as one string: the provider block above, written as JSON (valid YAML).
 DOC=$(printf '{%s}' "$PROVIDER" | "$PYHOST" -c 'import json,sys; print(json.dumps(sys.stdin.read()))')
@@ -105,20 +101,6 @@ reply=$(echo "$chat" | "$PYHOST" -c 'import json,sys;print(json.load(sys.stdin).
 sent=$(dx "head -1 /tmp/stub.log")
 echo "$sent" | grep -q '"auth": "Bearer team-secret-value"' && ok "the request carries the credential from .env" || die "auth sent: $(echo "$sent" | cut -c1-120)"
 echo "$sent" | grep -q '"gw": "slug"' && echo "$sent" | grep -q 'alice@example.com' && ok "the request carries gateway and user tags" || die "headers: $sent"
-
-echo "== tier marks in model names"
-for pair in '..$⠀CF⠀Gemma⠀4⠀(64k)|@cf/google/gemma-4' '.$$⠀CF⠀Qwen⠀3⠀(64k)|@cf/qwen/qwen-3' '$$$⠀CF⠀GLM⠀5⠀(64k)|@cf/zai-org/glm-5' '*$$$⠀Claude⠀5⠀(64k)|anthropic/claude-5'; do
-    want="${pair##*|}"; label="${pair%|*}"
-    dx "$PY /t/browser_sim.py $HOST" >/dev/null
-    dx ": > /tmp/stub.log"
-    set_model=$(dx "curl -s -m 30 -X POST -H 'Host: $HOST' -H 'X-Forwarded-Proto: https' -H 'Origin: https://$HOST' -H 'Sec-Fetch-Site: same-origin' -H 'Content-Type: application/json' -H \"Cookie: \$(cat /tmp/cookie-header)\" -d '{\"scope\":\"main\",\"provider\":\"custom:team-gateway\",\"model\":\"$label\"}' http://127.0.0.1:$PORT/api/model/set")
-    echo "     $set_model" | cut -c1-160
-    chat=$(dx "$PY /t/chat_sim.py $HOST 2>/dev/null" | tail -1)
-    [ "$(echo "$chat" | "$PYHOST" -c 'import json,sys;print(json.load(sys.stdin).get("reply",""))')" = stub-reply ] || die "pick '$label': $(echo "$chat" | cut -c1-500)"
-    dx "grep -q '\"model\": \"$want\"' /tmp/stub.log" && ok "picking '$label' sends $want upstream" || die "pick '$label' sent: $(dx 'cat /tmp/stub.log' | cut -c1-300)"
-    dx "! grep -qE '\"model\": \"[.\$*]' /tmp/stub.log" && ok "the name with its mark never goes upstream" || die "label went upstream"
-    dx "! grep -q 'default: [\x27\"]*[.\$*]' $HOME_DIR/config.yaml" && ok "the saved model is the real ID" || die "label saved as the model"
-done
 
 echo "== supervision"
 gateway_pid() { dx "$PY -c \"import json;print(json.load(open('$HOME_DIR/gateway.pid'))['pid'])\""; }
