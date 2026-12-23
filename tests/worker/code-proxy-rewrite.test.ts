@@ -58,6 +58,7 @@ describe("code-proxy-rewrite", () => {
       '<link rel="stylesheet" href=\'//cdn.example.com/a.css\' />',
       '<link rel="stylesheet" href="/proxy/40575/already.css" />',
       '<link rel="stylesheet" href="/__af/keep.css" />',
+      '<script src="/cdn-cgi/rum"></script>',
       '<script nonce="headNonce">window.x=1;</script>',
       "</head><body>",
       '<script defer src="/prism_bundle.js?v=2"></script>',
@@ -72,6 +73,7 @@ describe("code-proxy-rewrite", () => {
     expect(out).toContain("href='//cdn.example.com/a.css'");
     expect(out).toContain('href="/proxy/40575/already.css"');
     expect(out).toContain('href="/__af/keep.css"');
+    expect(out).toContain('src="/cdn-cgi/rum"');
     expect(out).toContain('src="/proxy/40575/prism_bundle.js?v=2"');
     expect(out).toContain('src="/proxy/40575/main.js?v=3"');
     expect(out).toContain('action="/proxy/40575/submit"');
@@ -233,5 +235,60 @@ describe("code-proxy-rewrite", () => {
     ]);
     expect(beaconCalls).toEqual(["/proxy/40575/beacon"]);
     expect(attrCalls).toEqual([["src", "/proxy/40575/dynamic.js"]]);
+  });
+
+  it("skips /cdn-cgi/, rewrites relative paths, and strips /proxy/<port> via history.replaceState in iframes only", () => {
+    const runShim = (inIframe: boolean) => {
+      const fetchCalls: string[] = [];
+      const replaceCalls: unknown[][] = [];
+      const loc = {
+        host: "code.example.com",
+        origin: "https://code.example.com",
+        pathname: "/proxy/40575/",
+        search: "?extensionView=true",
+        hash: "",
+        href: "https://code.example.com/proxy/40575/?extensionView=true",
+      };
+      const win: Record<string, unknown> = {
+        location: loc,
+        history: {
+          state: { k: 1 },
+          replaceState: (state: unknown, title: string, url: string) => {
+            replaceCalls.push([state, title, url]);
+            loc.pathname = url.split("?")[0];
+            loc.href = `https://code.example.com${url}`;
+          },
+        },
+        fetch: (input: unknown) => {
+          fetchCalls.push(String(input));
+        },
+        URL,
+      };
+      win.window = win;
+      win.self = win;
+      win.top = inIframe ? {} : win;
+      vm.runInContext(buildCodeProxyShimScript("/proxy/40575"), vm.createContext(win));
+      const W = win as { fetch: (u: string) => void };
+      W.fetch("/cdn-cgi/rum?x=1");
+      W.fetch("i18n/en.json?v=1");
+      W.fetch("./sub/a.js");
+      return { fetchCalls, replaceCalls };
+    };
+
+    const iframeRes = runShim(true);
+    expect(iframeRes.replaceCalls).toEqual([[{ k: 1 }, "", "/?extensionView=true"]]);
+    expect(iframeRes.fetchCalls).toEqual([
+      "/cdn-cgi/rum?x=1",
+      "/proxy/40575/i18n/en.json?v=1",
+      "/proxy/40575/sub/a.js",
+    ]);
+
+    const topRes = runShim(false);
+    expect(topRes.replaceCalls).toEqual([]);
+    expect(topRes.fetchCalls).toEqual([
+      "/cdn-cgi/rum?x=1",
+      "i18n/en.json?v=1",
+      "./sub/a.js",
+    ]);
   });
 });
