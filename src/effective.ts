@@ -36,9 +36,15 @@ export async function loadOverride(bucket: R2Bucket, email: string): Promise<Use
   return object ? ((await object.json()) as UserOverride) : null;
 }
 
+const GATEWAY_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
+
 /** A gateway ID also sits in the path of an AI Gateway URL, and the two must match. */
 export function withGateway(baseUrl: string, gateway: string): string {
-  return baseUrl.replace(/^(https:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/)[^/]+/, `$1${gateway}`);
+  if (!GATEWAY_ID_RE.test(gateway)) return baseUrl;
+  return baseUrl.replace(
+    /^(https:\/\/gateway\.ai\.cloudflare\.com\/v1\/[^/]+\/)[^/]+/,
+    (_m, prefix: string) => `${prefix}${gateway}`,
+  );
 }
 
 export function applyOverride(entries: GatewayProviderEntry[], override: UserOverride | null): GatewayProviderEntry[] {

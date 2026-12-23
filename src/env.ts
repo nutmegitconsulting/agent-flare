@@ -61,6 +61,11 @@ export interface Env {
    * Never set in production.
    */
   DEV_SERVICE_TOKEN_ID?: string;
+  /**
+   * Dev-only guard flag: must be "1" (or running on localhost/127.0.0.1) for
+   * DEV_SERVICE_TOKEN_ID to be honored. Never set in production.
+   */
+  ALLOW_DEV_SERVICE_TOKEN?: string;
 
   /**
    * Local tests only. When ALLOW_TEST_JWKS is "1", Access keys come from TEST_JWKS instead of

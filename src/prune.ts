@@ -1,5 +1,6 @@
 import type { R2Bucket } from "@cloudflare/workers-types";
 import type { DirectoryBackup } from "@cloudflare/sandbox";
+import { assertSafeSub } from "./userconfig";
 
 export interface BackupEntry {
   id: string;
@@ -12,8 +13,13 @@ const INDEX_KEY  = "backups-index.json";
 
 function keysFor(userId: string) {
   return {
-    index: `users/${userId}/${INDEX_KEY}`,
+    index: `users/${assertSafeSub(userId)}/${INDEX_KEY}`,
   };
+}
+
+/** Backups from SDK 1.0 are tar+zstd (marked with handle.format) and kept under hold/ in R2. */
+function isHeldBackup(entry: BackupEntry): boolean {
+  return Boolean((entry.handle as { format?: string } | undefined)?.format);
 }
 
 async function getIndex(bucket: R2Bucket, key: string): Promise<BackupEntry[]> {
@@ -79,11 +85,13 @@ export async function pruneSnapshots(
 ): Promise<{ kept: number; deleted: number }> {
   const keys = keysFor(userId);
   const index = await getIndex(bucket, keys.index);
-  if (index.length === 0) return { kept: 0, deleted: 0 };
+  const held = index.filter(isHeldBackup);
+  const active = index.filter((e) => !isHeldBackup(e));
+  if (active.length === 0) return { kept: 0, deleted: 0 };
 
   const now = Date.now();
   // Sort newest-first so the first backup encountered fills its slot
-  const sorted = [...index].sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));
+  const sorted = [...active].sort((a, b) => +new Date(b.createdAt) - +new Date(a.createdAt));
 
   const seenFiveMin = new Set<number>();
   const seenHour    = new Set<number>();
@@ -144,7 +152,7 @@ export async function pruneSnapshots(
     await bucket.delete(`backups/${entry.id}/meta.json`);
   }
 
-  const keptAsc = [...toKeep].sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt));
+  const keptAsc = [...held, ...toKeep].sort((a, b) => +new Date(a.createdAt) - +new Date(b.createdAt));
   await putIndex(bucket, keys.index, keptAsc);
   return { kept: toKeep.length, deleted: toDelete.length };
 }

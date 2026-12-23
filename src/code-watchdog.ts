@@ -1,13 +1,41 @@
 import { escapeHtml } from "./pages";
 
+const NONCE_VALUE_RE = /'nonce-([A-Za-z0-9+/=_-]+)'/;
+
+function extractCspNonce(cspHeader?: string | null): string | null {
+  if (!cspHeader) return null;
+  let scriptSrc: string | null = null;
+  let defaultSrc: string | null = null;
+  for (const rawDirective of cspHeader.split(";")) {
+    const directive = rawDirective.trim();
+    if (!directive) continue;
+    const spaceIdx = directive.search(/\s/);
+    if (spaceIdx === -1) continue;
+    const name = directive.slice(0, spaceIdx).toLowerCase();
+    const value = directive.slice(spaceIdx + 1);
+    if (name === "script-src" && scriptSrc === null) scriptSrc = value;
+    else if (name === "default-src" && defaultSrc === null) defaultSrc = value;
+  }
+  const effective = scriptSrc ?? defaultSrc;
+  if (!effective) return null;
+  const match = effective.match(NONCE_VALUE_RE);
+  return match ? match[1] : null;
+}
+
 /**
  * Injects the same-origin lifecycle watchdog script into code-server's top-level HTML
  * before VS Code's own scripts load so `window.WebSocket` can be wrapped before any
  * workbench reconnect loop starts. Preserves the response's CSP script nonce when present.
  */
-export function injectCodeWatchdog(html: string): string {
-  const nonceMatch = html.match(/<script[^>]*\snonce="([^"]+)"/i);
-  const nonceAttr = nonceMatch ? ` nonce="${escapeHtml(nonceMatch[1])}"` : "";
+export function injectCodeWatchdog(html: string, cspHeader?: string | null): string {
+  let nonce = extractCspNonce(cspHeader);
+  if (!nonce) {
+    const headMatch = html.match(/<head(?:\s[^>]*)?>([\s\S]*?)<\/head>/i);
+    const scope = headMatch ? headMatch[1] : html;
+    const nonceMatch = scope.match(/<script\b[^>]*\snonce="([A-Za-z0-9+/=_-]+)"/i);
+    nonce = nonceMatch ? nonceMatch[1] : null;
+  }
+  const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : "";
   const tag = `<script${nonceAttr} src="/__af/code/watchdog.js"></script>`;
   if (/<head(?:\s[^>]*)?>/i.test(html)) {
     return html.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${tag}`);

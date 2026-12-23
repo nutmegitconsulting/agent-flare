@@ -14,6 +14,8 @@ import { Hono } from "hono";
 import { AccessError, verifyAccessJwt, type AccessIdentity } from "./access";
 import { adminScreens } from "./admin";
 import { CODE_WATCHDOG_JS, injectCodeWatchdog } from "./code-watchdog";
+import { validateEnvName } from "./credentials";
+import { checkSameOriginCsrf } from "./csrf";
 import type { Env } from "./env";
 import { sandboxKeyFor } from "./gateway";
 import { parseLeaseHours } from "./lease";
@@ -46,11 +48,13 @@ app.use("*", async (c, next) => {
   const jwt = c.req.header("Cf-Access-Jwt-Assertion");
   if (!jwt) return c.text("Access token required", 401);
   try {
+    const hostname = new URL(c.req.url).hostname;
     const identity = await verifyAccessJwt(jwt, {
       teamDomain: c.env.ACCESS_TEAM_DOMAIN,
       audience: c.env.ACCESS_AUD_TAG,
       jwksJson: c.env.ALLOW_TEST_JWKS === "1" ? c.env.TEST_JWKS : undefined,
       devServiceTokenId: c.env.DEV_SERVICE_TOKEN_ID,
+      allowDevServiceToken: c.env.ALLOW_DEV_SERVICE_TOKEN === "1" || hostname === "localhost" || hostname === "127.0.0.1",
     });
     c.set("identity", identity);
     c.set("jwt", jwt);
@@ -61,6 +65,13 @@ app.use("*", async (c, next) => {
     }
     throw err;
   }
+  await next();
+});
+
+// In-Worker same-origin CSRF check on all /__af/* mutating routes.
+app.use("/__af/*", async (c, next) => {
+  const csrfError = checkSameOriginCsrf(c.req.raw, { requireProof: false });
+  if (csrfError) return c.text(`Forbidden: ${csrfError}`, 403);
   await next();
 });
 
@@ -215,6 +226,8 @@ const admin = new Hono<{ Bindings: Env; Variables: Vars }>();
 admin.use("*", async (c, next) => {
   const admins = (c.env.ADMIN_EMAILS ?? "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
   if (!admins.includes(c.get("identity").email)) return c.text("Admins only", 403);
+  const csrfError = checkSameOriginCsrf(c.req.raw, { requireProof: true });
+  if (csrfError) return c.text(`Forbidden: ${csrfError}`, 403);
   await next();
 });
 
@@ -247,14 +260,31 @@ admin.post("/users/:sub/prune", async (c) => {
   return c.json(await sandboxFor(c.env, c.req.param("sub")).prune());
 });
 
+const PREFILL_EMAIL_RE = /^[^\s@<>"']{1,128}@[^\s@<>"']{1,128}$/;
+
 /** Set .env values for a user before their first login, e.g. a personal API key. */
 admin.put("/prefill/:email", async (c) => {
-  const body = await c.req.json<Record<string, string>>().catch(() => null);
-  if (!body || typeof body !== "object" || Object.values(body).some((v) => typeof v !== "string" || /[\r\n]/.test(v))) {
+  const email = c.req.param("email");
+  if (!PREFILL_EMAIL_RE.test(email)) {
+    return c.json({ error: "invalid email address" }, 400);
+  }
+  const body = await c.req.json<Record<string, unknown>>().catch(() => null);
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
     return c.json({ error: "body must be a JSON object of single-line strings" }, 400);
   }
-  await putSealed(c.env.CREDENTIALS_KV, c.env.MASTER_KEY, prefillKey(c.req.param("email")), body);
-  return c.json({ ok: true, keys: Object.keys(body) });
+  const validated: Record<string, string> = {};
+  for (const [key, value] of Object.entries(body)) {
+    const keyError = validateEnvName(key);
+    if (keyError) {
+      return c.json({ error: `invalid key "${key}": ${keyError}` }, 400);
+    }
+    if (typeof value !== "string" || value.length > 4096 || /[\r\n]/.test(value)) {
+      return c.json({ error: `value for "${key}" must be a single-line string of up to 4096 characters` }, 400);
+    }
+    validated[key] = value;
+  }
+  await putSealed(c.env.CREDENTIALS_KV, c.env.MASTER_KEY, prefillKey(email), validated);
+  return c.json({ ok: true, keys: Object.keys(validated) });
 });
 
 const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string; raw: Request } }) => {
@@ -265,11 +295,18 @@ const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string;
   const rest = url.pathname.replace(/^\/__af\/admin\/ai/, "") || "/";
   const targetPath = rest === "/" ? "/admin" : `/admin${rest}`;
   const headers = new Headers(c.req.raw.headers);
-  headers.delete("cf-access-jwt-assertion");
-  headers.delete("cf-access-authenticated-user-email");
-  headers.delete("cf-access-token");
-  headers.delete("authorization");
-  headers.delete("cookie");
+  for (const name of [...headers.keys()]) {
+    if (
+      name.startsWith("cf-access-") ||
+      name.startsWith("x-sandbox-") ||
+      name.startsWith("x-af-") ||
+      name === "cf-container-target-port" ||
+      name === "authorization" ||
+      name === "cookie"
+    ) {
+      headers.delete(name);
+    }
+  }
   headers.set("X-AF-Admin", "1");
   headers.set("X-AF-Admin-Prefix", "/__af/admin/ai");
   const body = c.req.method === "GET" || c.req.method === "HEAD" ? undefined : await c.req.raw.arrayBuffer();
@@ -383,7 +420,7 @@ app.all("*", async (c) => {
       const headers = new Headers(res.headers);
       headers.delete("content-length");
       headers.delete("content-encoding");
-      return new Response(injectCodeWatchdog(html), {
+      return new Response(injectCodeWatchdog(html, res.headers.get("content-security-policy")), {
         status: res.status,
         statusText: res.statusText,
         headers,

@@ -69,9 +69,15 @@ describe("verifyAccessJwt", () => {
       .rejects.toThrow("no user identity");
   });
 
-  it("allows an allowlisted dev service token only when devServiceTokenId matches common_name", async () => {
+  it("allows an allowlisted dev service token only when allowDevServiceToken is true and devServiceTokenId matches common_name", async () => {
     const svcClaims = { iss: ISS, aud: [AUD], sub: "", common_name: "dev-e2e-client.access", exp: Math.floor(Date.now() / 1000) + 600 };
-    const devCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access" };
+    const unguardedCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access" };
+    await expect(verifyAccessJwt(await sign(svcClaims), unguardedCfg))
+      .rejects.toThrow("no user identity");
+    await expect(verifyAccessJwt(await sign(svcClaims), { ...unguardedCfg, allowDevServiceToken: false }))
+      .rejects.toThrow("no user identity");
+
+    const devCfg = { ...config(), devServiceTokenId: "dev-e2e-client.access", allowDevServiceToken: true };
 
     const identity = await verifyAccessJwt(await sign(svcClaims), devCfg);
     expect(identity).toMatchObject({ sub: "svc-e2e-bot", email: "e2e-bot@dev.local", issuer: ISS });
