@@ -1,0 +1,166 @@
+/**
+ * Same-origin path-based port-proxy rewriting helpers for `code-server`'s `/proxy/<port>/...`.
+ *
+ * Keeps all proxied extension/dev-server traffic on `<CODE_HOSTNAME>` itself — zero new
+ * hostnames, zero wildcard DNS records, and zero changes to Cloudflare Access or WAF rules.
+ */
+
+import { escapeHtml } from "./pages";
+
+export const CODE_PORT = 3000;
+
+export interface ParsedCodeProxyPath {
+  port: number;
+  prefix: string;
+  rest: string;
+  blocked?: boolean;
+}
+
+const PROXY_PATH_RE = /^\/proxy\/(\d{1,5})(?:(\/.*)|$)/;
+const NONCE_VALUE_RE = /'nonce-([A-Za-z0-9+/=_-]+)'/;
+
+/**
+ * Parses `/proxy/<port>/...` (case-sensitive `/proxy/`).
+ * Blocks port 3000 (`code-server` itself) and ports outside `1024..65535`.
+ */
+export function parseCodeProxyPath(pathname: string): ParsedCodeProxyPath | null {
+  const m = pathname.match(PROXY_PATH_RE);
+  if (!m) return null;
+  const port = Number(m[1]);
+  const prefix = `/proxy/${port}`;
+  const rest = m[2] ?? "";
+  if (!Number.isInteger(port) || port < 1024 || port > 65535 || port === CODE_PORT) {
+    return { port, prefix, rest, blocked: true };
+  }
+  return { port, prefix, rest };
+}
+
+/**
+ * Appends `origin` to every `frame-ancestors` directive in a CSP header if not already present.
+ * Preserves comma-separated multi-policy CSP headers.
+ */
+export function appendFrameAncestors(cspHeader: string | null, origin: string): string | null {
+  if (!cspHeader || !origin) return cspHeader;
+  const target = origin.trim();
+  if (!target) return cspHeader;
+  const policies = cspHeader.split(",");
+  let changed = false;
+  const nextPolicies = policies.map((policy) => {
+    const directives = policy.split(";");
+    const nextDirectives = directives.map((raw) => {
+      const trimmed = raw.trim();
+      if (!/^frame-ancestors(?:\s|$)/i.test(trimmed)) return raw;
+      const tokens = trimmed.split(/\s+/);
+      if (tokens.slice(1).some((t) => t.toLowerCase() === target.toLowerCase())) {
+        return raw;
+      }
+      changed = true;
+      const leading = raw.match(/^\s*/)?.[0] ?? "";
+      return `${leading}${trimmed} ${target}`;
+    });
+    return nextDirectives.join(";");
+  });
+  return changed ? nextPolicies.join(",") : cspHeader;
+}
+
+function shouldPrefixPathname(pathname: string, prefix: string): boolean {
+  if (!pathname.startsWith("/") || pathname.startsWith("//")) return false;
+  if (pathname === prefix || pathname.startsWith(`${prefix}/`)) return false;
+  if (pathname.startsWith("/proxy/") || pathname.startsWith("/absproxy/") || pathname.startsWith("/__af/")) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Rewrites `Location` redirect headers returned from `/proxy/<port>/...` so root-relative
+ * or same-origin redirects stay inside the proxy prefix.
+ */
+export function rewriteProxyLocation(location: string | null, prefix: string, origin: string): string | null {
+  if (!location) return location;
+  if (location.startsWith("/")) {
+    return shouldPrefixPathname(location, prefix) ? `${prefix}${location}` : location;
+  }
+  try {
+    const u = new URL(location);
+    if (u.origin === origin && shouldPrefixPathname(u.pathname, prefix)) {
+      u.pathname = `${prefix}${u.pathname}`;
+      return u.toString();
+    }
+  } catch {
+    return location;
+  }
+  return location;
+}
+
+function extractCspNonce(cspHeader?: string | null): string | null {
+  if (!cspHeader) return null;
+  let scriptSrc: string | null = null;
+  let defaultSrc: string | null = null;
+  for (const rawDirective of cspHeader.split(";")) {
+    const directive = rawDirective.trim();
+    if (!directive) continue;
+    const spaceIdx = directive.search(/\s/);
+    if (spaceIdx === -1) continue;
+    const name = directive.slice(0, spaceIdx).toLowerCase();
+    const value = directive.slice(spaceIdx + 1);
+    if (name === "script-src" && scriptSrc === null) scriptSrc = value;
+    else if (name === "default-src" && defaultSrc === null) defaultSrc = value;
+  }
+  const effective = scriptSrc ?? defaultSrc;
+  if (!effective) return null;
+  const match = effective.match(NONCE_VALUE_RE);
+  return match ? match[1] : null;
+}
+
+/**
+ * Builds the inline browser shim injected into `/proxy/<port>/` HTML documents so
+ * client-side requests targeting `/` or `window.location.origin` stay inside `/proxy/<port>`.
+ */
+export function buildCodeProxyShimScript(prefix: string): string {
+  const prefixJson = JSON.stringify(prefix);
+  return `(()=>{if(window.__afProxyShim)return;const P=${prefixJson};window.__afProxyShim=P;const skip=(p)=>p===P||p.startsWith(P+"/")||p.startsWith("/proxy/")||p.startsWith("/absproxy/")||p.startsWith("/__af/");const rw=(raw)=>{if(raw==null)return raw;if(typeof URL==="function"&&raw instanceof URL)return rw(raw.href);const s=String(raw);if(!s||s[0]==="#"||/^(?:data|blob|mailto|javascript):/i.test(s))return raw;if(s[0]==="/"&&s[1]!=="/")return skip(s)?s:P+s;if(/^(?:https?|wss?):/i.test(s)){try{const u=new URL(s);if(u.host===window.location.host&&u.pathname[0]==="/"&&!skip(u.pathname)){u.pathname=P+u.pathname;return u.toString();}}catch{}}return raw;};const OrigReq=window.Request;if(typeof OrigReq==="function"){const PatchedReq=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return new OrigReq(rw(input),init);}return new OrigReq(input,init);};PatchedReq.prototype=OrigReq.prototype;Object.setPrototypeOf(PatchedReq,OrigReq);window.Request=PatchedReq;}const origFetch=window.fetch;if(typeof origFetch==="function"){window.fetch=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){const nu=rw(input.url);if(nu!==input.url&&typeof OrigReq==="function"){return origFetch.call(this,new OrigReq(nu,input),init);}}return origFetch.call(this,input,init);};}if(window.XMLHttpRequest&&window.XMLHttpRequest.prototype){const origOpen=window.XMLHttpRequest.prototype.open;window.XMLHttpRequest.prototype.open=function(method,url,...rest){return origOpen.call(this,method,rw(url),...rest);};}const OrigWS=window.WebSocket;if(typeof OrigWS==="function"){const PatchedWS=function(url,protocols){return protocols===undefined?new OrigWS(rw(url)):new OrigWS(rw(url),protocols);};PatchedWS.prototype=OrigWS.prototype;for(const k of ["CONNECTING","OPEN","CLOSING","CLOSED"]){if(k in OrigWS)PatchedWS[k]=OrigWS[k];}window.WebSocket=PatchedWS;}const OrigES=window.EventSource;if(typeof OrigES==="function"){const PatchedES=function(url,init){return init===undefined?new OrigES(rw(url)):new OrigES(rw(url),init);};PatchedES.prototype=OrigES.prototype;window.EventSource=PatchedES;}for(const name of ["Worker","SharedWorker"]){const OrigW=window[name];if(typeof OrigW==="function"){const PatchedW=function(url,opts){return opts===undefined?new OrigW(rw(url)):new OrigW(rw(url),opts);};PatchedW.prototype=OrigW.prototype;window[name]=PatchedW;}}const OrigAudio=window.Audio;if(typeof OrigAudio==="function"){const PatchedAudio=function(src){return src===undefined?new OrigAudio():new OrigAudio(rw(src));};PatchedAudio.prototype=OrigAudio.prototype;window.Audio=PatchedAudio;}if(window.navigator&&typeof window.navigator.sendBeacon==="function"){const origBeacon=window.navigator.sendBeacon.bind(window.navigator);window.navigator.sendBeacon=(url,data)=>origBeacon(rw(url),data);}const TAGS=new Set(["SCRIPT","LINK","IMG","AUDIO","VIDEO","SOURCE","IFRAME","FORM"]);if(window.Element&&window.Element.prototype){const origSetAttr=window.Element.prototype.setAttribute;window.Element.prototype.setAttribute=function(name,value){const ln=String(name).toLowerCase();if((ln==="src"||ln==="href"||ln==="action")&&TAGS.has(this.tagName)){return origSetAttr.call(this,name,rw(value));}return origSetAttr.call(this,name,value);};}const patchProp=(ctor,prop)=>{if(!ctor||!ctor.prototype)return;const desc=Object.getOwnPropertyDescriptor(ctor.prototype,prop);if(desc&&typeof desc.set==="function"){Object.defineProperty(ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set(v){return desc.set.call(this,rw(v));}});}};patchProp(window.HTMLScriptElement,"src");patchProp(window.HTMLLinkElement,"href");patchProp(window.HTMLImageElement,"src");patchProp(window.HTMLMediaElement,"src");})();`;
+}
+
+/**
+ * Rewrites root-relative HTML asset attributes and injects the runtime proxy shim
+ * immediately inside `<head>` (preserving CSP script nonce when present).
+ */
+export function rewriteProxyHtml(html: string, prefix: string, cspHeader?: string | null): string {
+  let nonce = extractCspNonce(cspHeader);
+  if (!nonce) {
+    const headMatch = html.match(/<head(?:\s[^>]*)?>([\s\S]*?)<\/head>/i);
+    const scope = headMatch ? headMatch[1] : html;
+    const nonceMatch = scope.match(/<script\b[^>]*\snonce="([A-Za-z0-9+/=_-]+)"/i);
+    nonce = nonceMatch ? nonceMatch[1] : null;
+  }
+  const rewrittenHtml = html.replace(
+    /\b(href|src|action)=(["'])(\/[^"']*)\2/gi,
+    (full, attr: string, quote: string, val: string) => {
+      if (!shouldPrefixPathname(val, prefix)) return full;
+      return `${attr}=${quote}${prefix}${val}${quote}`;
+    },
+  );
+  const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : "";
+  const tag = `<script${nonceAttr}>${buildCodeProxyShimScript(prefix)}</script>`;
+  if (/<head(?:\s[^>]*)?>/i.test(rewrittenHtml)) {
+    return rewrittenHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${tag}`);
+  }
+  if (/<script\b/i.test(rewrittenHtml)) {
+    return rewrittenHtml.replace(/<script\b/i, `${tag}<script`);
+  }
+  return `${tag}${rewrittenHtml}`;
+}
+
+/**
+ * Rewrites root-relative CSS `url(/...)` references to stay inside `/proxy/<port>`.
+ */
+export function rewriteProxyCss(css: string, prefix: string): string {
+  return css.replace(
+    /url\(\s*(["']?)(\/[^)"']*)\1\s*\)/gi,
+    (full, quote: string, val: string) => {
+      if (!shouldPrefixPathname(val, prefix)) return full;
+      return `url(${quote}${prefix}${val}${quote})`;
+    },
+  );
+}
