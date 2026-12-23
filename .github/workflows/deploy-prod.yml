@@ -6,6 +6,11 @@ name: Deploy prod
 
 on:
   workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: "Rebuild and push container image even if content-hashed tag exists"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -72,6 +77,16 @@ jobs:
             exit 1
           fi
 
+      - name: Ensure container image
+        id: image
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CF_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          AF_WORKER_NAME: ${{ secrets.AF_WORKER_NAME }}
+          AF_IMAGE_OVERRIDE: ${{ secrets.AF_IMAGE }}
+          FORCE_REBUILD: ${{ inputs.force_rebuild || false }}
+        run: node scripts/ensure-container-image.mjs --repo "${AF_WORKER_NAME}-agentsandbox" --override-image "${AF_IMAGE_OVERRIDE}"
+
       - name: Render wrangler config
         run: node scripts/render-wrangler.mjs
         env:
@@ -92,7 +107,7 @@ jobs:
           AF_SNAPSHOT_CRON: ${{ secrets.AF_SNAPSHOT_CRON }}
           AF_TEMPLATE_SECRETS: ${{ secrets.AF_TEMPLATE_SECRETS }}
           AF_LOCAL_INFERENCE_SERVICE_ID: ${{ secrets.AF_LOCAL_INFERENCE_SERVICE_ID }}
-          AF_IMAGE: ${{ secrets.AF_IMAGE }}
+          AF_IMAGE: ${{ steps.image.outputs.ref }}
 
       - run: node scripts/check-deploy.mjs wrangler.jsonc --prod
 
