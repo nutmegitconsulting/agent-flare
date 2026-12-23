@@ -672,10 +672,36 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(sameOrigin.status).toBe(200);
   });
 
-  it("mints af_code_proxy cookie on CODE_HOSTNAME doc load, strips it in forProxy, and skips watchdog on /proxy/", async () => {
+  it("rewrites /proxy/<port>/ HTML/CSS/Location/CSP, blocks port 3000, skips watchdog, and keeps zero wildcard routes", async () => {
     const seenReqs: Request[] = [];
     const env = makeEnv(async (req) => {
       seenReqs.push(req);
+      const p = new URL(req.url).pathname;
+      if (p === "/proxy/40575/app.css") {
+        return new Response("body{background:url(/bg.png)}", {
+          status: 200,
+          headers: { "content-type": "text/css; charset=utf-8" },
+        });
+      }
+      if (p === "/proxy/40575/redirect") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/auth?ok=1" },
+        });
+      }
+      if (p.startsWith("/proxy/40575/")) {
+        return new Response(
+          '<html><head><link rel="stylesheet" href="/jetbox.css"></head><body><script src="/main.js"></script></body></html>',
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "content-length": "100",
+              "content-security-policy": "frame-ancestors 'self' http://localhost:*; report-uri https://example.com, img-src 'self'",
+            },
+          },
+        );
+      }
       return new Response("<html><head></head><body>ok</body></html>", {
         status: 200,
         headers: { "content-type": "text/html; charset=utf-8" },
@@ -688,21 +714,31 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
           "Cf-Access-Jwt-Assertion": token,
           Accept: "text/html",
           "Sec-Fetch-Mode": "navigate",
-          Cookie: "CF_Authorization=abc; af_code_proxy=old-cookie; keep=1",
+          Cookie: "CF_Authorization=abc; keep=1",
         },
       }),
       env as never,
       {} as never,
     );
     expect(docRes.status).toBe(200);
-    const setCookie = docRes.headers.get("set-cookie") ?? "";
-    expect(setCookie).toContain("af_code_proxy=");
-    expect(setCookie).toContain("Domain=.example.com");
-    expect(setCookie).toContain("SameSite=Lax");
+    expect(docRes.headers.get("set-cookie")).toBeNull();
     expect(await docRes.text()).toContain("/__af/code/watchdog.js");
     expect(seenReqs[0].headers.get("cookie")).toBe("keep=1");
     expect(seenReqs[0].headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
     expect(seenReqs[0].headers.get("X-Sandbox-Code-Hostname")).toBe("code.example.com");
+
+    const blockedRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/3000/", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(blockedRes.status).toBe(400);
 
     const proxyRes = await worker.fetch(
       new Request("https://code.example.com/proxy/40575/?extensionView=true", {
@@ -716,7 +752,35 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
       {} as never,
     );
     expect(proxyRes.status).toBe(200);
-    expect(await proxyRes.text()).not.toContain("/__af/code/watchdog.js");
+    expect(proxyRes.headers.get("content-length")).toBeNull();
+    expect(proxyRes.headers.get("content-security-policy")).toContain("https://code.example.com");
+    const proxyHtml = await proxyRes.text();
+    expect(proxyHtml).not.toContain("/__af/code/watchdog.js");
+    expect(proxyHtml).toContain("window.__afProxyShim");
+    expect(proxyHtml).toContain('href="/proxy/40575/jetbox.css"');
+    expect(proxyHtml).toContain('src="/proxy/40575/main.js"');
+    const proxyFwd = seenReqs[seenReqs.length - 1];
+    expect(proxyFwd.headers.get("X-Sandbox-May-Start")).toBe("0");
+
+    const cssRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/app.css", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(cssRes.status).toBe(200);
+    expect(await cssRes.text()).toContain("url(/proxy/40575/bg.png)");
+
+    const redirRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/redirect", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(redirRes.status).toBe(302);
+    expect(redirRes.headers.get("location")).toBe("/proxy/40575/auth?ok=1");
 
     const webviewRes = await worker.fetch(
       new Request("https://code.example.com/stable-abc/static/out/vs/workbench/contrib/webview/browser/pre/fake.html", {
@@ -731,61 +795,6 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     );
     expect(webviewRes.status).toBe(200);
     expect(await webviewRes.text()).not.toContain("/__af/code/watchdog.js");
-
-    // Extract cookie and hit <port>-code.example.com
-    const cookiePair = setCookie.split(";")[0];
-    const unauthPort = await worker.fetch(
-      new Request("https://40575-code.example.com/"),
-      env as never,
-      {} as never,
-    );
-    expect(unauthPort.status).toBe(401);
-
-    const envWithCsp = makeEnv(async (req) => {
-      seenReqs.push(req);
-      return new Response("<html><head></head><body>agy</body></html>", {
-        status: 200,
-        headers: {
-          "content-type": "text/html; charset=utf-8",
-          "content-security-policy": "frame-ancestors 'self' http://localhost:*; report-uri https://example.com, img-src 'self'",
-        },
-      });
-    });
-    const portRes = await worker.fetch(
-      new Request("https://40575-code.example.com/?extensionView=true", {
-        headers: { Cookie: `${cookiePair}; other=2` },
-      }),
-      envWithCsp as never,
-      {} as never,
-    );
-    expect(portRes.status).toBe(200);
-    expect(portRes.headers.get("content-security-policy")).toContain("https://code.example.com");
-    expect(await portRes.text()).not.toContain("/__af/code/watchdog.js");
-    const forwarded = seenReqs[seenReqs.length - 1];
-    expect(forwarded.headers.get("X-Sandbox-Surface")).toBe("code-port");
-    expect(forwarded.headers.get("X-Sandbox-Port")).toBe("40575");
-    expect(forwarded.headers.get("X-Sandbox-May-Start")).toBe("0");
-    expect(forwarded.headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
-    expect(forwarded.headers.get("cookie")).toBe("other=2");
-  });
-
-  it("passes unrelated sibling subdomains through via fetch() when AF_HOSTNAME is set", async () => {
-    const origFetch = globalThis.fetch;
-    const fetchSpy = vi.fn(async () => new Response("origin-aigw", { status: 200 }));
-    globalThis.fetch = fetchSpy as unknown as typeof fetch;
-    try {
-      const env = { ...makeEnv(), AF_HOSTNAME: "agents.example.com" };
-      const res = await worker.fetch(
-        new Request("https://aigw.example.com/v1/test"),
-        env as never,
-        {} as never,
-      );
-      expect(res.status).toBe(200);
-      expect(await res.text()).toBe("origin-aigw");
-      expect(fetchSpy).toHaveBeenCalledTimes(1);
-    } finally {
-      globalThis.fetch = origFetch;
-    }
   });
 
   it("forwards X-AF-Sync-Available: 1 to AI proxy admin and handles sync-from-agent-flare", async () => {

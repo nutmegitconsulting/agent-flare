@@ -16,14 +16,11 @@ import { adminScreens, audit } from "./admin";
 import { syncTeamsToAiProxy } from "./ai-sync";
 import {
   appendFrameAncestors,
-  buildCodeProxySetCookie,
-  CODE_PROXY_COOKIE_NAME,
-  CODE_PROXY_MAX_TTL_SECONDS,
-  parentDomainOf,
-  parseCodePortHostname,
-  signCodeProxyToken,
-  verifyCodeProxyCookie,
-} from "./code-proxy-auth";
+  parseCodeProxyPath,
+  rewriteProxyCss,
+  rewriteProxyHtml,
+  rewriteProxyLocation,
+} from "./code-proxy-rewrite";
 import { CODE_WATCHDOG_JS, injectCodeWatchdog } from "./code-watchdog";
 import { validateEnvName } from "./credentials";
 import { checkSameOriginCsrf } from "./csrf";
@@ -410,7 +407,7 @@ function forProxy(request: Request): Request {
     const kept = cookie
       .split(";")
       .map((p) => p.trim())
-      .filter((p) => !p.startsWith("CF_Authorization=") && !p.startsWith(`${CODE_PROXY_COOKIE_NAME}=`));
+      .filter((p) => !p.startsWith("CF_Authorization="));
     if (kept.length) headers.set("cookie", kept.join("; "));
     else headers.delete("cookie");
   }
@@ -436,6 +433,10 @@ app.all("*", async (c) => {
     if (!c.env.DEV_SANDBOX) {
       return c.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, 503);
     }
+    const proxyPath = parseCodeProxyPath(url.pathname);
+    if (proxyPath?.blocked) {
+      return c.text("Invalid proxy port", 400);
+    }
     const documentLoad = isDocumentLoad(c.req.raw);
     const proxied = forProxy(c.req.raw);
     const headers = new Headers(proxied.headers);
@@ -445,9 +446,9 @@ app.all("*", async (c) => {
     }
     headers.set("X-Sandbox-Code-Hostname", c.env.CODE_HOSTNAME);
     headers.set("X-Sandbox-Surface", "code");
-    headers.set("X-Sandbox-May-Start", documentLoad ? "1" : "0");
+    headers.set("X-Sandbox-May-Start", documentLoad && !proxyPath ? "1" : "0");
     const res = await c.env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
-    if (res.status === 503 && documentLoad) {
+    if (res.status === 503 && documentLoad && !proxyPath) {
       const body = await res.clone().json<{ state?: string; step?: string; reason?: string }>().catch(() => null);
       if (body?.state === "parked") {
         return new Response(codeParkedPage(body.reason), {
@@ -460,25 +461,46 @@ app.all("*", async (c) => {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "2" },
       });
     }
-    const isTopLevelWorkbench = url.pathname === "/" || url.pathname === "/index.html";
-    let setCookieHeader: string | null = null;
-    if (
-      documentLoad &&
-      res.ok &&
-      isTopLevelWorkbench &&
-      c.env.MASTER_KEY &&
-      c.env.MASTER_KEY.length >= 32 &&
-      parentDomainOf(c.env.CODE_HOSTNAME)
-    ) {
-      const nowSec = Math.floor(Date.now() / 1000);
-      const maxExp = nowSec + CODE_PROXY_MAX_TTL_SECONDS;
-      const exp = typeof identity.exp === "number" && identity.exp > nowSec ? Math.min(identity.exp, maxExp) : maxExp;
-      const token = await signCodeProxyToken(
-        { sub: identity.sub, email: identity.email, codeHost: c.env.CODE_HOSTNAME.toLowerCase(), exp },
-        c.env.MASTER_KEY,
-      );
-      setCookieHeader = buildCodeProxySetCookie(token, c.env.CODE_HOSTNAME, exp - nowSec);
+    if (proxyPath && res.status !== 101) {
+      const outHeaders = new Headers(res.headers);
+      const location = outHeaders.get("location");
+      const nextLocation = rewriteProxyLocation(location, proxyPath.prefix, url.origin);
+      if (nextLocation && nextLocation !== location) {
+        outHeaders.set("location", nextLocation);
+      }
+      const csp = outHeaders.get("content-security-policy");
+      const nextCsp = appendFrameAncestors(csp, `https://${c.env.CODE_HOSTNAME}`);
+      if (nextCsp !== csp && nextCsp !== null) {
+        outHeaders.set("content-security-policy", nextCsp);
+      }
+      const contentType = (outHeaders.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("text/html")) {
+        const html = await res.text();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-encoding");
+        return new Response(rewriteProxyHtml(html, proxyPath.prefix, outHeaders.get("content-security-policy")), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: outHeaders,
+        });
+      }
+      if (contentType.includes("text/css")) {
+        const css = await res.text();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-encoding");
+        return new Response(rewriteProxyCss(css, proxyPath.prefix), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: outHeaders,
+        });
+      }
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: outHeaders,
+      });
     }
+    const isTopLevelWorkbench = url.pathname === "/" || url.pathname === "/index.html";
     if (
       documentLoad &&
       res.ok &&
@@ -489,17 +511,7 @@ app.all("*", async (c) => {
       const outHeaders = new Headers(res.headers);
       outHeaders.delete("content-length");
       outHeaders.delete("content-encoding");
-      if (setCookieHeader) outHeaders.append("set-cookie", setCookieHeader);
       return new Response(injectCodeWatchdog(html, res.headers.get("content-security-policy")), {
-        status: res.status,
-        statusText: res.statusText,
-        headers: outHeaders,
-      });
-    }
-    if (setCookieHeader) {
-      const outHeaders = new Headers(res.headers);
-      outHeaders.append("set-cookie", setCookieHeader);
-      return new Response(res.body, {
         status: res.status,
         statusText: res.statusText,
         headers: outHeaders,
@@ -568,68 +580,7 @@ async function runPrune(env: Env): Promise<void> {
 }
 
 export default {
-  async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    const url = new URL(request.url);
-    const hostname = url.hostname.toLowerCase();
-    const codeHost = env.CODE_HOSTNAME?.trim().toLowerCase() ?? "";
-    const appHost = env.AF_HOSTNAME?.trim().toLowerCase() ?? "";
-
-    if (codeHost) {
-      const port = parseCodePortHostname(hostname, codeHost);
-      if (port !== null) {
-        const forbidden = forbiddenTestSettings(env, hostname);
-        if (forbidden.length) {
-          console.error(`[config] refusing to serve: test settings are set: ${forbidden.join(", ")}`);
-          return new Response("This deployment is misconfigured", { status: 500 });
-        }
-        const session = await verifyCodeProxyCookie(
-          request.headers.get("cookie"),
-          codeHost,
-          env.MASTER_KEY,
-        );
-        if (!session) {
-          return new Response("Authentication required", {
-            status: 401,
-            headers: { "cache-control": "no-store" },
-          });
-        }
-        if (!env.DEV_SANDBOX) {
-          return Response.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, { status: 503 });
-        }
-        const proxied = forProxy(request);
-        const headers = new Headers(proxied.headers);
-        headers.set("X-Sandbox-Key", sandboxKeyFor(session.sub));
-        headers.set("X-Sandbox-User-Email", session.email);
-        headers.set("X-Sandbox-Code-Hostname", codeHost);
-        headers.set("X-Sandbox-Surface", "code-port");
-        headers.set("X-Sandbox-Port", String(port));
-        headers.set("X-Sandbox-May-Start", "0");
-        const res = await env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
-        if (res.status === 101) {
-          return res;
-        }
-        const csp = res.headers.get("content-security-policy");
-        const nextCsp = appendFrameAncestors(csp, `https://${codeHost}`);
-        if (nextCsp !== csp && nextCsp !== null) {
-          const outHeaders = new Headers(res.headers);
-          outHeaders.set("content-security-policy", nextCsp);
-          return new Response(res.body, {
-            status: res.status,
-            statusText: res.statusText,
-            headers: outHeaders,
-          });
-        }
-        return res;
-      }
-    }
-
-    if (!appHost || hostname === appHost || hostname === codeHost || hostname === "localhost" || hostname === "127.0.0.1") {
-      return app.fetch(request, env, ctx);
-    }
-
-    // Transparent pass-through for unrelated sibling subdomains on the wildcard route.
-    return fetch(request);
-  },
+  fetch: app.fetch,
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext) {
     ctx.waitUntil(event.cron === PRUNE_CRON ? runPrune(env) : runSnapshots(env));
   },

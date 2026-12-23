@@ -15,7 +15,6 @@
     { "pattern": "agents.example.com", "custom_domain": true }
     // BEGIN_CODE_ROUTE
     , { "pattern": "code.example.com", "custom_domain": true }
-    // CODE_PROXY_WILDCARD_ROUTE
     // END_CODE_ROUTE
   ],
   "compatibility_date": "2026-08-03",

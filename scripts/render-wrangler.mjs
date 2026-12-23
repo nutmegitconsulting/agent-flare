@@ -81,16 +81,6 @@ if (env.AF_CODE_HOSTNAME?.trim()) {
   const codeHost = env.AF_CODE_HOSTNAME.trim();
   text = text.replace("code.example.com", codeHost);
   text = text.replace("code.example.com", codeHost);
-  const dot = codeHost.indexOf(".");
-  const parent = dot > 0 ? codeHost.slice(dot + 1) : "";
-  if (parent.includes(".")) {
-    text = text.replace(
-      "// CODE_PROXY_WILDCARD_ROUTE",
-      `, { "pattern": "*.${parent}/*", "zone_name": "${parent}" }`,
-    );
-  } else {
-    text = text.replace(/^[ \t]*\/\/ CODE_PROXY_WILDCARD_ROUTE\r?\n/m, "");
-  }
 } else {
   text = text.slice(0, codeRouteStart) + text.slice(codeRouteEnd + "// END_CODE_ROUTE".length);
   const hostStart = text.indexOf("// BEGIN_CODE_HOSTNAME");
