@@ -250,10 +250,64 @@ try {
   await syncToast.waitFor({ state: "visible", timeout: 15_000 });
   console.log("sync toast:", (await syncToast.textContent())?.trim());
 
-  // 8. Verify Google Antigravity extension icon in Activity Bar.
+  // 8. Verify Google Antigravity extension icon, subdomain iframe load, and no 404/CSP failures.
   const antigravityIcon = page.locator('.activitybar [aria-label*="Antigravity" i], .composite-bar [aria-label*="Antigravity" i]').first();
   await antigravityIcon.waitFor({ state: "visible", timeout: 30_000 });
   console.log("Google Antigravity activity bar icon visible");
+
+  const agyFailures = [];
+  const agyConsoleErrors = [];
+  const onResp = (res) => {
+    const u = res.url();
+    if (res.status() >= 400 && /main\.js|jetbox\.css|compiled_tailwind\.css|prism_bundle\.js/i.test(u)) {
+      agyFailures.push(`HTTP ${res.status()} ${u}`);
+    }
+  };
+  const onConsole = (msg) => {
+    const t = msg.text();
+    if (msg.type() === "error" && /watchdog\.js|__af\/code\/status/i.test(t)) {
+      agyConsoleErrors.push(t.slice(0, 300));
+    }
+  };
+  page.on("response", onResp);
+  page.on("console", onConsole);
+  try {
+    await antigravityIcon.click();
+    const portHostRe = new RegExp(`^https://\\d+-${host.replace(/\./g, "\\.")}/`);
+    let jetskiFrame = null;
+    const agyDeadline = Date.now() + 45_000;
+    while (Date.now() < agyDeadline) {
+      jetskiFrame = page.frames().find((f) => f.name() === "jetski-frame" && portHostRe.test(f.url())) || null;
+      if (jetskiFrame) break;
+      await page.waitForTimeout(1_000);
+    }
+    if (!jetskiFrame) {
+      const seenFrames = page.frames().map((f) => `${f.name() || "(unnamed)"}:${f.url()}`).join(" | ");
+      throw new Error(`jetski-frame did not load on <port>-${host} within 45s (frames: ${seenFrames})`);
+    }
+    console.log("Antigravity jetski-frame loaded on subdomain:", jetskiFrame.url().split("#")[0]);
+    await page.waitForTimeout(8_000);
+    if (screenshotDir) {
+      await page.screenshot({ path: join(screenshotDir, "agy-working.png") });
+    }
+    const loadFailedCount = await page.frames().reduce(async (accP, f) => {
+      const acc = await accP;
+      const txt = await f.evaluate(() => document.body?.innerText || "").catch(() => "");
+      return acc + (/Couldn't load this view/i.test(txt) ? 1 : 0);
+    }, Promise.resolve(0));
+    if (loadFailedCount > 0) {
+      errors.push("Antigravity panel shows 'Couldn't load this view'");
+    }
+    if (agyFailures.length) {
+      errors.push(`Antigravity asset errors: ${agyFailures.join(" | ")}`);
+    }
+    if (agyConsoleErrors.length) {
+      errors.push(`Antigravity watchdog CSP errors: ${agyConsoleErrors.join(" | ")}`);
+    }
+  } finally {
+    page.off("response", onResp);
+    page.off("console", onConsole);
+  }
 
   // 9. Verify no critical VS Code error notification appeared.
   const notifications = await page.locator(".notification-list-item").allTextContents();
