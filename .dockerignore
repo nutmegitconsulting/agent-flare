@@ -1,0 +1,14 @@
+.git
+node_modules
+tests
+plans
+src
+scripts
+.github
+.vscode
+*.md
+wrangler*.jsonc
+.dev.vars
+package*.json
+tsconfig.json
+vitest.config.*

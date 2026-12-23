@@ -12,6 +12,8 @@ export interface AccessIdentity {
   email: string;
   name?: string;
   issuer: string;
+  /** Token expiry epoch seconds, when present. */
+  exp?: number;
 }
 
 export interface AccessConfig {
@@ -119,12 +121,13 @@ export async function verifyAccessJwt(token: string, config: AccessConfig): Prom
         email: "e2e-bot@dev.local",
         name: "Dev E2E Service Token",
         issuer,
+        exp: claims.exp,
       };
     }
     throw new AccessError("token has no user identity");
   }
 
-  return { sub: claims.sub, email: claims.email.toLowerCase(), name: claims.name, issuer };
+  return { sub: claims.sub, email: claims.email.toLowerCase(), name: claims.name, issuer, exp: claims.exp };
 }
 
 /** For tests. */

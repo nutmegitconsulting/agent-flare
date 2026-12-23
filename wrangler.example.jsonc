@@ -82,6 +82,8 @@
     "TEMPLATE_SECRETS": "",
     // Streams restores instead of loading the whole archive into Durable Object memory.
     "SANDBOX_TRANSPORT": "rpc",
+    // Primary hostname for Agent Flare / Hermes (used with wildcard route pass-through).
+    "AF_HOSTNAME": "agents.example.com",
     // Public-TLD hostname intercepted via interceptOutboundHttps() for AI_PROXY (no public DNS).
     "AI_PROXY_HOSTNAME": "cf-aig-proxy.dev"
     // BEGIN_CODE_HOSTNAME
