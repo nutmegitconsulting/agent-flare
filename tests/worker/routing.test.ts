@@ -718,6 +718,20 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(proxyRes.status).toBe(200);
     expect(await proxyRes.text()).not.toContain("/__af/code/watchdog.js");
 
+    const webviewRes = await worker.fetch(
+      new Request("https://code.example.com/stable-abc/static/out/vs/workbench/contrib/webview/browser/pre/fake.html", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(webviewRes.status).toBe(200);
+    expect(await webviewRes.text()).not.toContain("/__af/code/watchdog.js");
+
     // Extract cookie and hit <port>-code.example.com
     const cookiePair = setCookie.split(";")[0];
     const unauthPort = await worker.fetch(
