@@ -35,7 +35,6 @@ if (missing.length) {
 
 const replacements = [
   ['"name": "agent-flare"', `"name": "${env.AF_WORKER_NAME || "agent-flare"}"`],
-  ["agents.example.com", env.AF_HOSTNAME],
   ["your-team.cloudflareaccess.com", env.ACCESS_TEAM_DOMAIN],
   ["your-access-application-aud", env.ACCESS_AUD_TAG],
   ["YOUR_KV_NAMESPACE_ID", env.AF_KV_ID],
@@ -82,6 +81,16 @@ if (env.AF_CODE_HOSTNAME?.trim()) {
   const codeHost = env.AF_CODE_HOSTNAME.trim();
   text = text.replace("code.example.com", codeHost);
   text = text.replace("code.example.com", codeHost);
+  const dot = codeHost.indexOf(".");
+  const parent = dot > 0 ? codeHost.slice(dot + 1) : "";
+  if (parent.includes(".")) {
+    text = text.replace(
+      "// CODE_PROXY_WILDCARD_ROUTE",
+      `, { "pattern": "*.${parent}/*", "zone_name": "${parent}" }`,
+    );
+  } else {
+    text = text.replace(/^[ \t]*\/\/ CODE_PROXY_WILDCARD_ROUTE\r?\n/m, "");
+  }
 } else {
   text = text.slice(0, codeRouteStart) + text.slice(codeRouteEnd + "// END_CODE_ROUTE".length);
   const hostStart = text.indexOf("// BEGIN_CODE_HOSTNAME");
@@ -108,6 +117,8 @@ for (const [from, to] of replacements) {
   if (!text.includes(from)) throw new Error(`template no longer contains ${from}`);
   text = text.replace(from, to);
 }
+if (!text.includes("agents.example.com")) throw new Error("template no longer contains agents.example.com");
+text = text.replaceAll("agents.example.com", env.AF_HOSTNAME);
 const out = env.AF_WRANGLER_OUT || "wrangler.jsonc";
 writeFileSync(out, text);
 console.log(`wrote ${out}`);

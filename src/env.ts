@@ -28,6 +28,11 @@ export interface Env {
    */
   AI_PROXY_HOSTNAME?: string;
   /**
+   * Optional: primary hostname for Agent Flare / Hermes (e.g. "agents.example.com").
+   * Used with wildcard routes so unrelated sibling subdomains pass through transparently.
+   */
+  AF_HOSTNAME?: string;
+  /**
    * Optional: secondary hostname for code-server / VS Code (e.g. "code.example.com").
    * Requests to this hostname route directly to DEV_SANDBOX without waking AgentSandbox.
    */

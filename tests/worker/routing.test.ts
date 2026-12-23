@@ -671,4 +671,164 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     );
     expect(sameOrigin.status).toBe(200);
   });
+
+  it("mints af_code_proxy cookie on CODE_HOSTNAME doc load, strips it in forProxy, and skips watchdog on /proxy/", async () => {
+    const seenReqs: Request[] = [];
+    const env = makeEnv(async (req) => {
+      seenReqs.push(req);
+      return new Response("<html><head></head><body>ok</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    });
+
+    const docRes = await worker.fetch(
+      new Request("https://code.example.com/?folder=/workspace", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+          Cookie: "CF_Authorization=abc; af_code_proxy=old-cookie; keep=1",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(docRes.status).toBe(200);
+    const setCookie = docRes.headers.get("set-cookie") ?? "";
+    expect(setCookie).toContain("af_code_proxy=");
+    expect(setCookie).toContain("Domain=.example.com");
+    expect(setCookie).toContain("SameSite=Lax");
+    expect(await docRes.text()).toContain("/__af/code/watchdog.js");
+    expect(seenReqs[0].headers.get("cookie")).toBe("keep=1");
+    expect(seenReqs[0].headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
+    expect(seenReqs[0].headers.get("X-Sandbox-Code-Hostname")).toBe("code.example.com");
+
+    const proxyRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/?extensionView=true", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(await proxyRes.text()).not.toContain("/__af/code/watchdog.js");
+
+    // Extract cookie and hit <port>-code.example.com
+    const cookiePair = setCookie.split(";")[0];
+    const unauthPort = await worker.fetch(
+      new Request("https://40575-code.example.com/"),
+      env as never,
+      {} as never,
+    );
+    expect(unauthPort.status).toBe(401);
+
+    const envWithCsp = makeEnv(async (req) => {
+      seenReqs.push(req);
+      return new Response("<html><head></head><body>agy</body></html>", {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "content-security-policy": "frame-ancestors 'self' http://localhost:*; report-uri https://example.com, img-src 'self'",
+        },
+      });
+    });
+    const portRes = await worker.fetch(
+      new Request("https://40575-code.example.com/?extensionView=true", {
+        headers: { Cookie: `${cookiePair}; other=2` },
+      }),
+      envWithCsp as never,
+      {} as never,
+    );
+    expect(portRes.status).toBe(200);
+    expect(portRes.headers.get("content-security-policy")).toContain("https://code.example.com");
+    expect(await portRes.text()).not.toContain("/__af/code/watchdog.js");
+    const forwarded = seenReqs[seenReqs.length - 1];
+    expect(forwarded.headers.get("X-Sandbox-Surface")).toBe("code-port");
+    expect(forwarded.headers.get("X-Sandbox-Port")).toBe("40575");
+    expect(forwarded.headers.get("X-Sandbox-May-Start")).toBe("0");
+    expect(forwarded.headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
+    expect(forwarded.headers.get("cookie")).toBe("other=2");
+  });
+
+  it("passes unrelated sibling subdomains through via fetch() when AF_HOSTNAME is set", async () => {
+    const origFetch = globalThis.fetch;
+    const fetchSpy = vi.fn(async () => new Response("origin-aigw", { status: 200 }));
+    globalThis.fetch = fetchSpy as unknown as typeof fetch;
+    try {
+      const env = { ...makeEnv(), AF_HOSTNAME: "agents.example.com" };
+      const res = await worker.fetch(
+        new Request("https://aigw.example.com/v1/test"),
+        env as never,
+        {} as never,
+      );
+      expect(res.status).toBe(200);
+      expect(await res.text()).toBe("origin-aigw");
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it("forwards X-AF-Sync-Available: 1 to AI proxy admin and handles sync-from-agent-flare", async () => {
+    const seenPaths: string[] = [];
+    let sawSyncHeader = "";
+    const env = {
+      ...makeEnv(
+        undefined,
+        async (req) => {
+          const p = new URL(req.url).pathname;
+          seenPaths.push(p);
+          sawSyncHeader = req.headers.get("X-AF-Sync-Available") ?? "";
+          if (p === "/admin/sync-teams") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                created_teams: 0,
+                existing_teams: 0,
+                total_teams: 0,
+                synced_users: 0,
+                synced_domains: 0,
+                default_team: null,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("teams-html", { status: 200 });
+        },
+        "alice@example.com",
+      ),
+      BACKUP_BUCKET: {
+        get: async () => null,
+        put: async () => {},
+        list: async () => ({ delimitedPrefixes: [], objects: [], truncated: false }),
+      },
+    };
+
+    const getRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/teams", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(getRes.status).toBe(200);
+    expect(sawSyncHeader).toBe("1");
+
+    const syncRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/sync-from-agent-flare", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(syncRes.status).toBe(303);
+    expect(syncRes.headers.get("location")).toBe("/__af/admin/ai/teams?synced=1");
+    expect(seenPaths).toContain("/admin/sync-teams");
+  });
 });

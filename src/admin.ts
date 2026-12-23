@@ -28,6 +28,7 @@ import { validateProviders, type GatewayProviderEntry } from "./providers";
 import type { AgentSandbox } from "./sandbox";
 import { checkConfigText, loadBaseConfig, loadRoleConfig, loadUserConfig, saveBaseConfig, saveRoleConfig } from "./userconfig";
 import { loadAssignments, templateSecrets, type Assignments, type TemplateDefinition } from "./templates";
+import { syncTeamsToAiProxy } from "./ai-sync";
 
 type Vars = { identity: AccessIdentity; jwt: string };
 type App = Hono<{ Bindings: Env; Variables: Vars }>;
@@ -445,6 +446,7 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     if (Object.keys(override).length) await c.env.BACKUP_BUCKET.put(overrideKey(email), JSON.stringify(override));
     else await c.env.BACKUP_BUCKET.delete(overrideKey(email));
     await audit(c, "override.set", email, { ...override });
+    await maybeAutoSyncAiProxy(c);
     return seeOther(back);
   });
 
@@ -540,6 +542,13 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
   admin.get("/roles", async (c) => {
     const roles = await listRoles(c.env.BACKUP_BUCKET);
     const assignments = (await loadAssignments(c.env.BACKUP_BUCKET)) ?? {};
+    const syncedBanner =
+      c.req.query("synced") === "1"
+        ? `<p style="color:#4ade80">Synced roles and assignments to AI Proxy teams.</p>`
+        : "";
+    const syncButton = c.env.AI_PROXY
+      ? `<form method="post" action="/__af/admin/roles/sync-ai" class="inline"><button>Sync Roles → AI Proxy Teams</button></form>`
+      : "";
     const rows = await Promise.all(roles.map(async (r) => {
       const definition = await readDefinition(c.env.BACKUP_BUCKET, r);
       const providers = Array.isArray(definition?.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
@@ -547,7 +556,8 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       const people = Object.entries(assignments.users ?? {}).filter(([, t]) => t === r).map(([u]) => u);
       return `<tr><td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td><td><code>${e(defaultModel)}</code></td><td>${e(people.join(", ") || "none")}</td></tr>`;
     }));
-    return page("Roles", `<p class="muted">A role manages provider keys, a first-boot default model, and an optional seed config.yaml (models shown in the picker come from config.yaml). Roles make setup easy; they don't limit access. The provider key is readable by each user's agent, so anyone can reach what that key allows.</p>
+    return page("Roles", `${syncedBanner}<p class="muted">A role manages provider keys, a first-boot default model, and an optional seed config.yaml (models shown in the picker come from config.yaml). Roles make setup easy; they don't limit access. The provider key is readable by each user's agent, so anyone can reach what that key allows.</p>
+      ${syncButton}
       <div class="scroll"><table><tr><th>Role</th><th>Default model</th><th>Assigned people</th></tr>${rows.join("") || `<tr><td colspan="3" class="muted">No roles yet.</td></tr>`}</table></div>
       <p>Everyone else gets: <code>${e(assignments.default ?? "nothing")}</code>.</p>
       <p><a href="/__af/admin/base-config">Edit the base config.yaml</a>: what a new account starts with when its role has no config.yaml, or it has no role.</p>
@@ -557,6 +567,19 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       <form method="post" action="/__af/admin/assign"><label for="a-email">Email</label><input id="a-email" type="text" name="email">
         <label for="a-role">Role</label><select id="a-role" name="role">${roleOptions(roles, null, "Remove assignment")}</select>
         <br><button>Save</button></form>`);
+  });
+
+  admin.post("/roles/sync-ai", async (c) => {
+    const back = "/__af/admin/roles";
+    if (!c.env.AI_PROXY) return problem("AI proxy is not configured (no AI_PROXY binding).", back);
+    try {
+      const result = await syncTeamsToAiProxy(c.env);
+      await audit(c, "ai_proxy.sync_teams", "ai-proxy", { ...result });
+      return seeOther("/__af/admin/roles?synced=1");
+    } catch (err) {
+      console.error(`[admin:ai-sync] ${err instanceof Error ? err.message : String(err)}`);
+      return problem("Could not sync roles to AI Proxy. Check the logs and try again.", back);
+    }
   });
 
   admin.post("/assign", async (c) => {
@@ -685,6 +708,7 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     await audit(c, "role.save", role, {
       provider: entry.name, gateway: entry.gateway_id, default: entry.model,
     });
+    await maybeAutoSyncAiProxy(c);
     return seeOther(back);
   });
 
@@ -704,6 +728,15 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       <div class="scroll"><table><tr><th>When</th><th>Who</th><th>What</th><th>Target</th><th>Detail</th></tr>${rows || `<tr><td colspan="5" class="muted">Nothing yet.</td></tr>`}</table></div>`);
   });
 
+  async function maybeAutoSyncAiProxy(c: Ctx): Promise<void> {
+    if (!c.env.AI_PROXY) return;
+    try {
+      await syncTeamsToAiProxy(c.env);
+    } catch (err) {
+      console.warn(`[admin:ai-auto-sync] ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
   async function assign(c: Ctx, email: string, role: string): Promise<string | null> {
     if (role && !(await readDefinition(c.env.BACKUP_BUCKET, role))) return "That role doesn't exist.";
     const assignments: Assignments = (await loadAssignments(c.env.BACKUP_BUCKET)) ?? {};
@@ -711,6 +744,7 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     if (role) users[email.toLowerCase()] = role;
     await c.env.BACKUP_BUCKET.put("config/assignments.json", JSON.stringify({ ...assignments, users }, null, 2));
     await audit(c, role ? "role.assign" : "role.unassign", email, role ? { role } : undefined);
+    await maybeAutoSyncAiProxy(c);
     return null;
   }
 

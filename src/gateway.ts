@@ -55,7 +55,7 @@ export class SandboxGateway extends WorkerEntrypoint<Env> {
     if (!binding) {
       return json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, 503);
     }
-    const props = (this.ctx as unknown as { props?: { sub?: string } }).props;
+    const props = (this.ctx as unknown as { props?: { sub?: string; email?: string } }).props;
     const sub = props?.sub;
     if (!sub) {
       return json({ error: "gateway started without an identity" }, 500);
@@ -66,6 +66,9 @@ export class SandboxGateway extends WorkerEntrypoint<Env> {
     const headers = new Headers(request.headers);
     stripUntrustedHeaders(headers);
     headers.set("X-Sandbox-Key", sandboxKeyFor(sub));
+    if (props.email) {
+      headers.set("X-Sandbox-User-Email", props.email);
+    }
 
     // Bodies are JSON commands the sidecar caps, so buffer rather than stream; the plugin never
     // sends a streaming body. The `sandbox` command's shell is a WebSocket upgrade (GET /pty): it
@@ -81,7 +84,7 @@ export class AiProxyGateway extends WorkerEntrypoint<Env> {
     if (!binding) {
       return json({ error: "AI proxy feature is off (no AI_PROXY binding)" }, 503);
     }
-    const props = (this.ctx as unknown as { props?: { sub?: string } }).props;
+    const props = (this.ctx as unknown as { props?: { sub?: string; email?: string } }).props;
     const sub = props?.sub;
     if (!sub) {
       return json({ error: "gateway started without an identity" }, 500);
@@ -96,6 +99,9 @@ export class AiProxyGateway extends WorkerEntrypoint<Env> {
     const headers = new Headers(request.headers);
     stripUntrustedHeaders(headers);
     headers.set("X-AF-User", sub);
+    if (props.email) {
+      headers.set("X-AF-User-Label", props.email);
+    }
     headers.set("X-AF-Surface", "hermes");
 
     const body = request.method === "GET" || request.method === "HEAD" ? undefined : await request.arrayBuffer();
