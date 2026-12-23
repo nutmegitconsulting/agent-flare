@@ -12,7 +12,15 @@
 import { getSandbox } from "@cloudflare/sandbox";
 import { Hono } from "hono";
 import { AccessError, verifyAccessJwt, type AccessIdentity } from "./access";
-import { adminScreens } from "./admin";
+import { adminScreens, audit } from "./admin";
+import { syncTeamsToAiProxy } from "./ai-sync";
+import {
+  appendFrameAncestors,
+  parseCodeProxyPath,
+  rewriteProxyCss,
+  rewriteProxyHtml,
+  rewriteProxyLocation,
+} from "./code-proxy-rewrite";
 import { CODE_WATCHDOG_JS, injectCodeWatchdog } from "./code-watchdog";
 import { validateEnvName } from "./credentials";
 import { checkSameOriginCsrf } from "./csrf";
@@ -155,7 +163,12 @@ app.post("/__af/profiles", async (c) => {
 // VS Code (DEV_SANDBOX) control & launcher routes (all under /__af/* WAF rule)
 // ---------------------------------------------------------------------------
 
-async function forwardDevSandbox(env: Env, sub: string, path: string, request: Request): Promise<Response> {
+async function forwardDevSandbox(
+  env: Env,
+  identity: AccessIdentity,
+  path: string,
+  request: Request,
+): Promise<Response> {
   if (!env.DEV_SANDBOX) {
     return Response.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, { status: 503 });
   }
@@ -164,7 +177,13 @@ async function forwardDevSandbox(env: Env, sub: string, path: string, request: R
   headers.delete("authorization");
   headers.delete("cf-access-client-id");
   headers.delete("cf-access-client-secret");
-  headers.set("X-Sandbox-Key", sandboxKeyFor(sub));
+  headers.set("X-Sandbox-Key", sandboxKeyFor(identity.sub));
+  if (identity.email) {
+    headers.set("X-Sandbox-User-Email", identity.email);
+  }
+  if (env.CODE_HOSTNAME) {
+    headers.set("X-Sandbox-Code-Hostname", env.CODE_HOSTNAME);
+  }
   const body = proxied.method === "GET" || proxied.method === "HEAD" ? undefined : await proxied.arrayBuffer();
   return env.DEV_SANDBOX.fetch(new Request(`https://dev-sandbox.internal${path}`, {
     method: request.method,
@@ -173,7 +192,7 @@ async function forwardDevSandbox(env: Env, sub: string, path: string, request: R
   }));
 }
 
-app.get("/__af/code/status", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/status", c.req.raw));
+app.get("/__af/code/status", (c) => forwardDevSandbox(c.env, c.get("identity"), "/status", c.req.raw));
 app.get("/__af/code/watchdog.js", () =>
   new Response(CODE_WATCHDOG_JS, {
     status: 200,
@@ -185,17 +204,17 @@ app.get("/__af/code/watchdog.js", () =>
 );
 
 app.post("/__af/code/wake", async (c) => {
-  const res = await forwardDevSandbox(c.env, c.get("identity").sub, "/code/wake", c.req.raw);
+  const res = await forwardDevSandbox(c.env, c.get("identity"), "/code/wake", c.req.raw);
   if ((c.req.header("accept") ?? "").includes("text/html") && res.ok) {
     return c.redirect("/", 303);
   }
   return res;
 });
 
-app.post("/__af/code/stop", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/stop", c.req.raw));
-app.get("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/lease", c.req.raw));
-app.post("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/lease", c.req.raw));
-app.post("/__af/code/activity", (c) => forwardDevSandbox(c.env, c.get("identity").sub, "/code/activity", c.req.raw));
+app.post("/__af/code/stop", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/stop", c.req.raw));
+app.get("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
+app.post("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
+app.post("/__af/code/activity", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/activity", c.req.raw));
 
 app.get("/__af/launch", (c) => {
   const url = new URL(c.req.url);
@@ -205,16 +224,16 @@ app.get("/__af/launch", (c) => {
 });
 
 app.get("/__af/launcher/status", async (c) => {
-  const { sub, email } = c.get("identity");
+  const identity = c.get("identity");
   const [hermes, code] = await Promise.all([
-    sandboxFor(c.env, sub).leaseStatus().catch(() => null),
+    sandboxFor(c.env, identity.sub).leaseStatus().catch(() => null),
     c.env.DEV_SANDBOX
-      ? forwardDevSandbox(c.env, sub, "/status", new Request("https://dev-sandbox.internal/status"))
+      ? forwardDevSandbox(c.env, identity, "/status", new Request("https://dev-sandbox.internal/status"))
           .then(async (r) => (r.ok ? await r.json() : { available: false, status: r.status }))
           .catch(() => ({ available: false }))
       : Promise.resolve({ available: false }),
   ]);
-  return c.json({ email, hermes, code }, 200, { "cache-control": "no-store" });
+  return c.json({ email: identity.email, hermes, code }, 200, { "cache-control": "no-store" });
 });
 
 // ---------------------------------------------------------------------------
@@ -309,6 +328,9 @@ const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string;
   }
   headers.set("X-AF-Admin", "1");
   headers.set("X-AF-Admin-Prefix", "/__af/admin/ai");
+  if (c.env.AI_PROXY) {
+    headers.set("X-AF-Sync-Available", "1");
+  }
   const body = c.req.method === "GET" || c.req.method === "HEAD" ? undefined : await c.req.raw.arrayBuffer();
   return c.env.AI_PROXY.fetch(new Request(`https://ai-proxy.internal${targetPath}${url.search}`, {
     method: c.req.method,
@@ -317,6 +339,19 @@ const forwardAiAdmin = async (c: { env: Env; req: { url: string; method: string;
     redirect: "manual",
   }));
 };
+admin.post("/ai/sync-from-agent-flare", async (c) => {
+  if (!c.env.AI_PROXY) {
+    return c.text("AI proxy is not configured (no AI_PROXY binding)", 503);
+  }
+  try {
+    const result = await syncTeamsToAiProxy(c.env);
+    await audit(c, "ai_proxy.sync_teams", "ai-proxy", { ...result });
+    return c.redirect("/__af/admin/ai/teams?synced=1", 303);
+  } catch (err) {
+    console.error(`[admin:ai-sync] ${err instanceof Error ? err.message : String(err)}`);
+    return c.text("Failed to sync roles to AI Proxy", 500);
+  }
+});
 admin.all("/ai", forwardAiAdmin);
 admin.all("/ai/*", forwardAiAdmin);
 
@@ -369,7 +404,10 @@ function forProxy(request: Request): Request {
   headers.delete("cf-access-token");
   const cookie = headers.get("cookie");
   if (cookie) {
-    const kept = cookie.split(";").map((p) => p.trim()).filter((p) => !p.startsWith("CF_Authorization="));
+    const kept = cookie
+      .split(";")
+      .map((p) => p.trim())
+      .filter((p) => !p.startsWith("CF_Authorization="));
     if (kept.length) headers.set("cookie", kept.join("; "));
     else headers.delete("cookie");
   }
@@ -395,14 +433,22 @@ app.all("*", async (c) => {
     if (!c.env.DEV_SANDBOX) {
       return c.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, 503);
     }
+    const proxyPath = parseCodeProxyPath(url.pathname);
+    if (proxyPath?.blocked) {
+      return c.text("Invalid proxy port", 400);
+    }
     const documentLoad = isDocumentLoad(c.req.raw);
     const proxied = forProxy(c.req.raw);
     const headers = new Headers(proxied.headers);
     headers.set("X-Sandbox-Key", sandboxKeyFor(identity.sub));
+    if (identity.email) {
+      headers.set("X-Sandbox-User-Email", identity.email);
+    }
+    headers.set("X-Sandbox-Code-Hostname", c.env.CODE_HOSTNAME);
     headers.set("X-Sandbox-Surface", "code");
-    headers.set("X-Sandbox-May-Start", documentLoad ? "1" : "0");
+    headers.set("X-Sandbox-May-Start", documentLoad && !proxyPath ? "1" : "0");
     const res = await c.env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
-    if (res.status === 503 && documentLoad) {
+    if (res.status === 503 && documentLoad && !proxyPath) {
       const body = await res.clone().json<{ state?: string; step?: string; reason?: string }>().catch(() => null);
       if (body?.state === "parked") {
         return new Response(codeParkedPage(body.reason), {
@@ -415,15 +461,60 @@ app.all("*", async (c) => {
         headers: { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "retry-after": "2" },
       });
     }
-    if (documentLoad && res.ok && (res.headers.get("content-type") ?? "").toLowerCase().includes("text/html")) {
+    if (proxyPath && res.status !== 101) {
+      const outHeaders = new Headers(res.headers);
+      const location = outHeaders.get("location");
+      const nextLocation = rewriteProxyLocation(location, proxyPath.prefix, url.origin);
+      if (nextLocation && nextLocation !== location) {
+        outHeaders.set("location", nextLocation);
+      }
+      const csp = outHeaders.get("content-security-policy");
+      const nextCsp = appendFrameAncestors(csp, `https://${c.env.CODE_HOSTNAME}`);
+      if (nextCsp !== csp && nextCsp !== null) {
+        outHeaders.set("content-security-policy", nextCsp);
+      }
+      const contentType = (outHeaders.get("content-type") ?? "").toLowerCase();
+      if (contentType.includes("text/html")) {
+        const html = await res.text();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-encoding");
+        return new Response(rewriteProxyHtml(html, proxyPath.prefix, outHeaders.get("content-security-policy")), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: outHeaders,
+        });
+      }
+      if (contentType.includes("text/css")) {
+        const css = await res.text();
+        outHeaders.delete("content-length");
+        outHeaders.delete("content-encoding");
+        return new Response(rewriteProxyCss(css, proxyPath.prefix), {
+          status: res.status,
+          statusText: res.statusText,
+          headers: outHeaders,
+        });
+      }
+      return new Response(res.body, {
+        status: res.status,
+        statusText: res.statusText,
+        headers: outHeaders,
+      });
+    }
+    const isTopLevelWorkbench = url.pathname === "/" || url.pathname === "/index.html";
+    if (
+      documentLoad &&
+      res.ok &&
+      isTopLevelWorkbench &&
+      (res.headers.get("content-type") ?? "").toLowerCase().includes("text/html")
+    ) {
       const html = await res.text();
-      const headers = new Headers(res.headers);
-      headers.delete("content-length");
-      headers.delete("content-encoding");
+      const outHeaders = new Headers(res.headers);
+      outHeaders.delete("content-length");
+      outHeaders.delete("content-encoding");
       return new Response(injectCodeWatchdog(html, res.headers.get("content-security-policy")), {
         status: res.status,
         statusText: res.statusText,
-        headers,
+        headers: outHeaders,
       });
     }
     return res;

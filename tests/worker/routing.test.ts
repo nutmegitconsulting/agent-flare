@@ -671,4 +671,187 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     );
     expect(sameOrigin.status).toBe(200);
   });
+
+  it("rewrites /proxy/<port>/ HTML/CSS/Location/CSP, blocks port 3000, skips watchdog, and keeps zero wildcard routes", async () => {
+    const seenReqs: Request[] = [];
+    const env = makeEnv(async (req) => {
+      seenReqs.push(req);
+      const p = new URL(req.url).pathname;
+      if (p === "/proxy/40575/app.css") {
+        return new Response("body{background:url(/bg.png)}", {
+          status: 200,
+          headers: { "content-type": "text/css; charset=utf-8" },
+        });
+      }
+      if (p === "/proxy/40575/redirect") {
+        return new Response(null, {
+          status: 302,
+          headers: { location: "/auth?ok=1" },
+        });
+      }
+      if (p.startsWith("/proxy/40575/")) {
+        return new Response(
+          '<html><head><link rel="stylesheet" href="/jetbox.css"></head><body><script src="/main.js"></script></body></html>',
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "content-length": "100",
+              "content-security-policy": "frame-ancestors 'self' http://localhost:*; report-uri https://example.com, img-src 'self'",
+            },
+          },
+        );
+      }
+      return new Response("<html><head></head><body>ok</body></html>", {
+        status: 200,
+        headers: { "content-type": "text/html; charset=utf-8" },
+      });
+    });
+
+    const docRes = await worker.fetch(
+      new Request("https://code.example.com/?folder=/workspace", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+          Cookie: "CF_Authorization=abc; keep=1",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(docRes.status).toBe(200);
+    expect(docRes.headers.get("set-cookie")).toBeNull();
+    expect(await docRes.text()).toContain("/__af/code/watchdog.js");
+    expect(seenReqs[0].headers.get("cookie")).toBe("keep=1");
+    expect(seenReqs[0].headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
+    expect(seenReqs[0].headers.get("X-Sandbox-Code-Hostname")).toBe("code.example.com");
+
+    const blockedRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/3000/", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(blockedRes.status).toBe(400);
+
+    const proxyRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/?extensionView=true", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(proxyRes.status).toBe(200);
+    expect(proxyRes.headers.get("content-length")).toBeNull();
+    expect(proxyRes.headers.get("content-security-policy")).toContain("https://code.example.com");
+    const proxyHtml = await proxyRes.text();
+    expect(proxyHtml).not.toContain("/__af/code/watchdog.js");
+    expect(proxyHtml).toContain("window.__afProxyShim");
+    expect(proxyHtml).toContain('href="/proxy/40575/jetbox.css"');
+    expect(proxyHtml).toContain('src="/proxy/40575/main.js"');
+    const proxyFwd = seenReqs[seenReqs.length - 1];
+    expect(proxyFwd.headers.get("X-Sandbox-May-Start")).toBe("0");
+
+    const cssRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/app.css", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(cssRes.status).toBe(200);
+    expect(await cssRes.text()).toContain("url(/proxy/40575/bg.png)");
+
+    const redirRes = await worker.fetch(
+      new Request("https://code.example.com/proxy/40575/redirect", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(redirRes.status).toBe(302);
+    expect(redirRes.headers.get("location")).toBe("/proxy/40575/auth?ok=1");
+
+    const webviewRes = await worker.fetch(
+      new Request("https://code.example.com/stable-abc/static/out/vs/workbench/contrib/webview/browser/pre/fake.html", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Accept: "text/html",
+          "Sec-Fetch-Mode": "navigate",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(webviewRes.status).toBe(200);
+    expect(await webviewRes.text()).not.toContain("/__af/code/watchdog.js");
+  });
+
+  it("forwards X-AF-Sync-Available: 1 to AI proxy admin and handles sync-from-agent-flare", async () => {
+    const seenPaths: string[] = [];
+    let sawSyncHeader = "";
+    const env = {
+      ...makeEnv(
+        undefined,
+        async (req) => {
+          const p = new URL(req.url).pathname;
+          seenPaths.push(p);
+          sawSyncHeader = req.headers.get("X-AF-Sync-Available") ?? "";
+          if (p === "/admin/sync-teams") {
+            return new Response(
+              JSON.stringify({
+                ok: true,
+                created_teams: 0,
+                existing_teams: 0,
+                total_teams: 0,
+                synced_users: 0,
+                synced_domains: 0,
+                default_team: null,
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          return new Response("teams-html", { status: 200 });
+        },
+        "alice@example.com",
+      ),
+      BACKUP_BUCKET: {
+        get: async () => null,
+        put: async () => {},
+        list: async () => ({ delimitedPrefixes: [], objects: [], truncated: false }),
+      },
+    };
+
+    const getRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/teams", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(getRes.status).toBe(200);
+    expect(sawSyncHeader).toBe("1");
+
+    const syncRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/admin/ai/sync-from-agent-flare", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(syncRes.status).toBe(303);
+    expect(syncRes.headers.get("location")).toBe("/__af/admin/ai/teams?synced=1");
+    expect(seenPaths).toContain("/admin/sync-teams");
+  });
 });

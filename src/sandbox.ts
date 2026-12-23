@@ -223,7 +223,7 @@ export class AgentSandbox extends Sandbox<Env> {
         interceptOutboundHttp?: (addr: string, binding: Fetcher) => Promise<void>;
         interceptOutboundHttps?: (addr: string, binding: Fetcher) => Promise<void>;
       };
-      exports?: Record<string, (options: { props: { sub: string } }) => Fetcher>;
+      exports?: Record<string, (options: { props: { sub: string; email?: string } }) => Fetcher>;
     };
     if (this.env.DEV_SANDBOX) {
       if (!surface.container?.interceptOutboundHttp) {
@@ -234,7 +234,7 @@ export class AgentSandbox extends Sandbox<Env> {
         try {
           await surface.container.interceptOutboundHttp(
             DEV_SANDBOX_INTERNAL_HOST,
-            surface.exports.SandboxGateway({ props: { sub: identity.sub } }),
+            surface.exports.SandboxGateway({ props: { sub: identity.sub, email: identity.email } }),
           );
         } catch (err) {
           console.warn(`[dev-sandbox:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);
@@ -265,7 +265,7 @@ export class AgentSandbox extends Sandbox<Env> {
         try {
           await surface.container.interceptOutboundHttps(
             aiProxyHostname,
-            surface.exports.AiProxyGateway({ props: { sub: identity.sub } }),
+            surface.exports.AiProxyGateway({ props: { sub: identity.sub, email: identity.email } }),
           );
         } catch (err) {
           console.warn(`[ai-proxy:${identity.sub}] intercept not registered: ${err instanceof Error ? err.message : String(err)}`);

@@ -35,7 +35,6 @@ if (missing.length) {
 
 const replacements = [
   ['"name": "agent-flare"', `"name": "${env.AF_WORKER_NAME || "agent-flare"}"`],
-  ["agents.example.com", env.AF_HOSTNAME],
   ["your-team.cloudflareaccess.com", env.ACCESS_TEAM_DOMAIN],
   ["your-access-application-aud", env.ACCESS_AUD_TAG],
   ["YOUR_KV_NAMESPACE_ID", env.AF_KV_ID],
@@ -108,6 +107,8 @@ for (const [from, to] of replacements) {
   if (!text.includes(from)) throw new Error(`template no longer contains ${from}`);
   text = text.replace(from, to);
 }
+if (!text.includes("agents.example.com")) throw new Error("template no longer contains agents.example.com");
+text = text.replaceAll("agents.example.com", env.AF_HOSTNAME);
 const out = env.AF_WRANGLER_OUT || "wrangler.jsonc";
 writeFileSync(out, text);
 console.log(`wrote ${out}`);

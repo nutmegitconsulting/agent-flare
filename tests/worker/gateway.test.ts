@@ -8,9 +8,13 @@ vi.mock("cloudflare:workers", () => ({
 
 const { SandboxGateway, AiProxyGateway, sandboxKeyFor } = await import("../../src/gateway");
 
-function gateway(sub: string | undefined, binding?: { fetch: (request: Request) => Promise<Response> }) {
+function gateway(
+  sub: string | undefined,
+  binding?: { fetch: (request: Request) => Promise<Response> },
+  email?: string,
+) {
   const Gateway = SandboxGateway as unknown as new (ctx: unknown, env: unknown) => { fetch(request: Request): Promise<Response> };
-  return new Gateway({ props: sub ? { sub } : undefined }, { DEV_SANDBOX: binding });
+  return new Gateway({ props: sub ? { sub, ...(email ? { email } : {}) } : undefined }, { DEV_SANDBOX: binding });
 }
 
 describe("SandboxGateway", () => {
@@ -18,7 +22,7 @@ describe("SandboxGateway", () => {
     const seen: Request[] = [];
     const reply = new Response("{}");
     const binding = { fetch: async (request: Request) => (seen.push(request), reply) };
-    const response = await gateway("User-123", binding).fetch(new Request("http://cfsandbox.internal/exec", {
+    const response = await gateway("User-123", binding, "alice@example.com").fetch(new Request("http://cfsandbox.internal/exec", {
       method: "POST",
       body: '{"command":"id"}',
       headers: {
@@ -36,6 +40,7 @@ describe("SandboxGateway", () => {
     }));
     expect(response).toBe(reply);
     expect(seen[0].headers.get("X-Sandbox-Key")).toBe(sandboxKeyFor("User-123"));
+    expect(seen[0].headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
     expect(seen[0].headers.get("X-Sandbox-Surface")).toBeNull();
     expect(seen[0].headers.get("X-AF-User")).toBeNull();
     expect(seen[0].headers.get("X-AF-Surface")).toBeNull();
@@ -68,9 +73,13 @@ describe("SandboxGateway", () => {
   });
 });
 
-function aiProxyGateway(sub: string | undefined, binding?: { fetch: (request: Request) => Promise<Response> }) {
+function aiProxyGateway(
+  sub: string | undefined,
+  binding?: { fetch: (request: Request) => Promise<Response> },
+  email?: string,
+) {
   const Gateway = AiProxyGateway as unknown as new (ctx: unknown, env: unknown) => { fetch(request: Request): Promise<Response> };
-  return new Gateway({ props: sub ? { sub } : undefined }, { AI_PROXY: binding });
+  return new Gateway({ props: sub ? { sub, ...(email ? { email } : {}) } : undefined }, { AI_PROXY: binding });
 }
 
 describe("AiProxyGateway", () => {
@@ -78,7 +87,7 @@ describe("AiProxyGateway", () => {
     const seen: Request[] = [];
     const reply = new Response('{"object":"list","data":[]}');
     const binding = { fetch: async (request: Request) => (seen.push(request), reply) };
-    const response = await aiProxyGateway("user-abc", binding).fetch(new Request("http://ai.internal/v1/chat/completions", {
+    const response = await aiProxyGateway("user-abc", binding, "alice@example.com").fetch(new Request("http://ai.internal/v1/chat/completions", {
       method: "POST",
       body: '{"model":"gpt-4o"}',
       headers: {
@@ -96,6 +105,7 @@ describe("AiProxyGateway", () => {
     }));
     expect(response).toBe(reply);
     expect(seen[0].headers.get("X-AF-User")).toBe("user-abc");
+    expect(seen[0].headers.get("X-AF-User-Label")).toBe("alice@example.com");
     expect(seen[0].headers.get("X-AF-Surface")).toBe("hermes");
     expect(seen[0].headers.get("X-AF-Admin")).toBeNull();
     expect(seen[0].headers.get("X-Sandbox-Key")).toBeNull();
