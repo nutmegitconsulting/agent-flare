@@ -499,8 +499,12 @@ export class AgentSandbox extends Sandbox<Env> {
     name: string,
     cwd?: string,
   ): Promise<{ ok: boolean; profile?: string; path?: string; cwd?: string | null; error?: string }> {
-    if (!/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(name)) {
-      return { ok: false, error: "profile name must be 1-64 alphanumeric, dash, or underscore characters" };
+    const canon = name.trim().toLowerCase();
+    if (canon === "default" || !/^[a-z0-9][a-z0-9_-]{0,63}$/.test(canon)) {
+      return {
+        ok: false,
+        error: "profile name must be 1-64 lowercase alphanumeric, dash, or underscore characters (and not 'default')",
+      };
     }
     if (cwd !== undefined && (!cwd.startsWith("/workspace") || cwd.includes("..") || /['"\\;\n\r]/.test(cwd))) {
       return { ok: false, error: "cwd must be /workspace or a subdirectory of /workspace" };
@@ -509,7 +513,7 @@ export class AgentSandbox extends Sandbox<Env> {
       return { ok: false, error: "container is not running" };
     }
     const cwdArg = cwd ? ` --cwd '${cwd}'` : "";
-    const result = await this.exec(`${AF_STATE} create-profile ${HERMES_HOME} ${name}${cwdArg}`);
+    const result = await this.exec(`${AF_STATE} create-profile ${HERMES_HOME} ${canon}${cwdArg}`);
     try {
       return JSON.parse(result.stdout);
     } catch {
