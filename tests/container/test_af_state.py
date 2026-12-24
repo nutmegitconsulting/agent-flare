@@ -569,6 +569,40 @@ class Apply(Base):
         self.assertEqual([p["name"] for p in listed["profiles"]], ["client-api", "fresh_one"])
         self.assertTrue(all(p["sandbox_enabled"] for p in listed["profiles"]))
 
+    def test_kanban_defaults_seed_once_and_respect_user_opt_out(self):
+        from ruamel.yaml import YAML
+        yaml = YAML()
+        initial_yaml = "platform_toolsets:\n  cli:\n  - file\n  - terminal\n"
+        report = self.bundle(config_yaml=initial_yaml, dev_sandbox=True)
+        self.assertTrue(report["kanban_seeded"])
+
+        cfg = self.config()
+        self.assertEqual(cfg["kanban"]["dispatch_in_gateway"], True)
+        self.assertEqual(cfg["kanban"]["dispatch_interval_seconds"], 5)
+        self.assertEqual(cfg["platform_toolsets"]["cli"], ["file", "terminal", "kanban"])
+
+        marker = json.loads((self.home / af_state.TEMPLATE_MARKER).read_text())
+        self.assertTrue(marker["kanban_seeded"])
+
+        # Subsequent boot after user disables kanban and changes interval must preserve their choices.
+        opted_out_yaml = (
+            "platform_toolsets:\n  cli:\n  - file\n  - terminal\n"
+            "kanban:\n  dispatch_in_gateway: false\n  dispatch_interval_seconds: 60\n"
+        )
+        self.bundle(config_yaml=opted_out_yaml, dev_sandbox=True)
+        cfg2 = self.config()
+        self.assertEqual(cfg2["kanban"]["dispatch_in_gateway"], False)
+        self.assertEqual(cfg2["kanban"]["dispatch_interval_seconds"], 60)
+        self.assertEqual(cfg2["platform_toolsets"]["cli"], ["file", "terminal"])
+
+        # create_profile preserves existing platform_toolsets.cli and adds kanban.
+        profile_dir = self.home / "profiles" / "kb-worker"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("platform_toolsets:\n  cli:\n  - file\n  - terminal\n")
+        af_state.create_profile(self.home, "kb-worker", "/workspace/kb-worker")
+        prof_cfg = yaml.load((profile_dir / "config.yaml").read_text())
+        self.assertEqual(prof_cfg["platform_toolsets"]["cli"], ["file", "terminal", "kanban"])
+
 
 if __name__ == "__main__":
     unittest.main()
