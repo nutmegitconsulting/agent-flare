@@ -330,6 +330,33 @@ def _block_style(node):
 
 DEV_SANDBOX_PLUGIN = "cloudflare-sandbox"
 DEV_SANDBOX_BACKEND = "cloudflare_sandbox"
+DEFAULT_KANBAN_CONFIG = {"dispatch_in_gateway": True, "dispatch_interval_seconds": 5}
+
+
+def _enable_kanban_toolset_via_hermes(target_home: Path) -> bool:
+    """Enable the ``kanban`` toolset on ``cli`` through Hermes' own API so all default toolsets are preserved."""
+    if not Path(HERMES_SOURCE).is_dir():
+        return False
+    old_hermes_home = os.environ.get("HERMES_HOME")
+    try:
+        if HERMES_SOURCE not in sys.path:
+            sys.path.insert(0, HERMES_SOURCE)
+        os.environ["HERMES_HOME"] = str(target_home)
+        from hermes_cli.config import load_config  # noqa: PLC0415
+        from hermes_cli.tools_config import _save_platform_tools  # noqa: PLC0415
+        from tools.toolsets import _get_platform_tools  # noqa: PLC0415
+        cfg = load_config()
+        enabled = set(_get_platform_tools(cfg, "cli", include_default_mcp_servers=False))
+        enabled.add("kanban")
+        _save_platform_tools(cfg, "cli", enabled)
+        return True
+    except Exception:
+        return False
+    finally:
+        if old_hermes_home is None:
+            os.environ.pop("HERMES_HOME", None)
+        else:
+            os.environ["HERMES_HOME"] = old_hermes_home
 
 
 def _dev_sandbox(config: dict, bound: bool, *, force: bool = False) -> None:
@@ -539,10 +566,17 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
             config["terminal"] = terminal
         terminal["cwd"] = cwd
 
+    prof_toolsets = config.get("platform_toolsets")
+    prof_kanban_inline = isinstance(prof_toolsets, dict) and isinstance(prof_toolsets.get("cli"), list)
+    if prof_kanban_inline and "kanban" not in prof_toolsets["cli"]:
+        prof_toolsets["cli"].append("kanban")
+
     buffer = StringIO()
     yaml.default_flow_style = False
     yaml.dump(_block_style(config), buffer)
     _write(config_path, buffer.getvalue().encode())
+    if not prof_kanban_inline:
+        _enable_kanban_toolset_via_hermes(profile_dir)
 
     root_env = _env_values(home / ".env")
     prof_env = _env_values(profile_dir / ".env")
@@ -726,6 +760,18 @@ def apply(home: Path, bundle_path: Path) -> dict:
     _deep_merge(config, bundle.get("config_platform") or {})
     _dev_sandbox(config, bool(bundle.get("dev_sandbox")))
 
+    kanban_seeded = bool(marker.get("kanban_seeded"))
+    seed_kanban_after_write = False
+    if not kanban_seeded:
+        _fill_defaults(config, {"kanban": dict(DEFAULT_KANBAN_CONFIG)})
+        platform_toolsets = config.get("platform_toolsets")
+        if isinstance(platform_toolsets, dict) and isinstance(platform_toolsets.get("cli"), list):
+            if "kanban" not in platform_toolsets["cli"]:
+                platform_toolsets["cli"].append("kanban")
+            kanban_seeded = True
+        else:
+            seed_kanban_after_write = True
+
     env_path = home / ".env"
     lines = env_path.read_text(encoding="utf-8").splitlines() if env_path.exists() else []
     existing = {line.split("=", 1)[0].strip() for line in lines}
@@ -755,6 +801,9 @@ def apply(home: Path, bundle_path: Path) -> dict:
     yaml.default_flow_style = False
     yaml.dump(_block_style(config), buffer)
     _write(config_path, buffer.getvalue().encode())
+    if seed_kanban_after_write and _enable_kanban_toolset_via_hermes(home):
+        kanban_seeded = True
+    report["kanban_seeded"] = kanban_seeded
     cf_dev_sandbox_url = env_values.get("CF_DEV_SANDBOX_URL") or (bundle.get("platform_env") or {}).get("CF_DEV_SANDBOX_URL")
     report["profiles_dev_sandbox"] = _profiles_dev_sandbox(
         home, bool(bundle.get("dev_sandbox")), yaml, cf_dev_sandbox_url
@@ -764,6 +813,7 @@ def apply(home: Path, bundle_path: Path) -> dict:
         "name": template.get("name"), "applied": int(time.time()), "managed_env": sorted(managed),
         "selected_provider": selected,
         "selected_model": model.get("default") if selected and isinstance(model, dict) else None,
+        "kanban_seeded": kanban_seeded,
     }).encode())
 
     session_token = bundle.get("session_token")
