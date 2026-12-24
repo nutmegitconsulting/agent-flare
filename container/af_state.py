@@ -332,11 +332,12 @@ DEV_SANDBOX_PLUGIN = "cloudflare-sandbox"
 DEV_SANDBOX_BACKEND = "cloudflare_sandbox"
 
 
-def _dev_sandbox(config: dict, bound: bool) -> None:
+def _dev_sandbox(config: dict, bound: bool, *, force: bool = False) -> None:
     """With a dev sandbox bound to this deployment, the plugin is on and the terminal runs there from the
-    first boot, with nothing for the user to enable. Both yield to a choice in the document: a plugin
-    listed under plugins.disabled stays off, and a terminal.backend that names something stays. Without
-    the binding the backend can't work, so both are taken out again and the terminal is Hermes' default."""
+    first boot, with nothing for the user to enable. Both yield to a choice in the document unless
+    ``force=True`` (explicit Sandbox Profiles provisioning): a plugin listed under plugins.disabled stays
+    off, and a terminal.backend that names something stays. Without the binding the backend can't work,
+    so both are taken out again and the terminal is Hermes' default."""
     plugins = config.get("plugins")
     terminal = config.get("terminal")
     if bound:
@@ -346,11 +347,16 @@ def _dev_sandbox(config: dict, bound: bool) -> None:
         if not isinstance(enabled, list):
             enabled = plugins["enabled"] = []
         off = plugins.get("disabled")
-        if DEV_SANDBOX_PLUGIN not in enabled and DEV_SANDBOX_PLUGIN not in (off if isinstance(off, list) else []):
+        if force and isinstance(off, list) and DEV_SANDBOX_PLUGIN in off:
+            off.remove(DEV_SANDBOX_PLUGIN)
+        if DEV_SANDBOX_PLUGIN not in enabled and (force or DEV_SANDBOX_PLUGIN not in (off if isinstance(off, list) else [])):
             enabled.append(DEV_SANDBOX_PLUGIN)
         if not isinstance(terminal, dict):
             terminal = config["terminal"] = {}
-        if not terminal.get("backend") and DEV_SANDBOX_PLUGIN in enabled:
+        if force:
+            if DEV_SANDBOX_PLUGIN in enabled:
+                terminal["backend"] = DEV_SANDBOX_BACKEND
+        elif not terminal.get("backend") and DEV_SANDBOX_PLUGIN in enabled:
             terminal["backend"] = DEV_SANDBOX_BACKEND
         return
     if isinstance(plugins, dict) and isinstance(plugins.get("enabled"), list) and DEV_SANDBOX_PLUGIN in plugins["enabled"]:
@@ -391,7 +397,43 @@ def _profiles_dev_sandbox(home: Path, bound: bool, yaml, cf_dev_sandbox_url: str
     return changed
 
 
-_PROFILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_PROFILE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,63}$")
+_PROFILE_IDENTITY_MARKERS = ("config.yaml", ".env", "SOUL.md", "profile.yaml", "auth.json", "state.db")
+_PROFILE_DIRS = ("memories", "sessions", "skills", "skins", "logs", "plans", "workspace", "cron", "home")
+
+
+def _profile_has_identity(profile_dir: Path) -> bool:
+    return any((profile_dir / marker).is_file() or (profile_dir / marker).is_symlink()
+               for marker in _PROFILE_IDENTITY_MARKERS)
+
+
+def _profile_is_deleted(profile_dir: Path) -> bool:
+    if Path(HERMES_SOURCE).is_dir():
+        try:
+            if HERMES_SOURCE not in sys.path:
+                sys.path.insert(0, HERMES_SOURCE)
+            from hermes_constants import named_profile_is_deleted  # noqa: PLC0415
+            return bool(named_profile_is_deleted(profile_dir))
+        except Exception:
+            pass
+    return (profile_dir / ".deleted").exists()
+
+
+def _clear_profile_deleted(profile_dir: Path) -> None:
+    if Path(HERMES_SOURCE).is_dir():
+        try:
+            if HERMES_SOURCE not in sys.path:
+                sys.path.insert(0, HERMES_SOURCE)
+            from hermes_constants import clear_named_profile_deleted  # noqa: PLC0415
+            clear_named_profile_deleted(profile_dir)
+        except Exception:
+            pass
+    tombstone = profile_dir / ".deleted"
+    if tombstone.exists() or tombstone.is_symlink():
+        try:
+            tombstone.unlink()
+        except OSError:
+            pass
 
 
 def list_profiles(home: Path) -> dict:
@@ -403,7 +445,8 @@ def list_profiles(home: Path) -> dict:
     items: list[dict] = []
     if profiles_dir.is_dir():
         for entry in sorted(profiles_dir.iterdir()):
-            if not entry.is_dir() or not _PROFILE_NAME_RE.match(entry.name):
+            if (not entry.is_dir() or entry.name == "default" or not _PROFILE_NAME_RE.match(entry.name)
+                    or _profile_is_deleted(entry) or not _profile_has_identity(entry)):
                 continue
             config_path = entry / "config.yaml"
             config: dict = {}
@@ -430,8 +473,9 @@ def list_profiles(home: Path) -> dict:
 
 def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
     """Create or update ~/.hermes/profiles/<name>/ pre-wired for the user's shared DevSandbox."""
-    if not _PROFILE_NAME_RE.match(name):
-        raise ValueError("profile name must be 1-64 alphanumeric, dash, or underscore characters")
+    name = name.strip().lower()
+    if name == "default" or not _PROFILE_NAME_RE.match(name):
+        raise ValueError("profile name must be 1-64 lowercase alphanumeric, dash, or underscore characters (and not 'default')")
     if cwd is not None:
         norm = os.path.normpath(cwd)
         if norm != "/workspace" and not norm.startswith("/workspace/"):
@@ -443,7 +487,31 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
     yaml.preserve_quotes = True
 
     profile_dir = home / "profiles" / name
-    profile_dir.mkdir(parents=True, exist_ok=True)
+    if not profile_dir.is_dir() or not _profile_has_identity(profile_dir) or _profile_is_deleted(profile_dir):
+        _clear_profile_deleted(profile_dir)
+        bootstrapped = False
+        if Path(HERMES_SOURCE).is_dir():
+            old_hermes_home = os.environ.get("HERMES_HOME")
+            try:
+                if HERMES_SOURCE not in sys.path:
+                    sys.path.insert(0, HERMES_SOURCE)
+                os.environ["HERMES_HOME"] = str(home)
+                from hermes_cli.profiles import create_profile as hermes_create_profile  # noqa: PLC0415
+                hermes_create_profile(name, seed_model=True)
+                bootstrapped = True
+            except FileExistsError:
+                bootstrapped = True
+            except Exception:
+                bootstrapped = False
+            finally:
+                if old_hermes_home is None:
+                    os.environ.pop("HERMES_HOME", None)
+                else:
+                    os.environ["HERMES_HOME"] = old_hermes_home
+        if not bootstrapped:
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            for subdir in _PROFILE_DIRS:
+                (profile_dir / subdir).mkdir(parents=True, exist_ok=True)
     config_path = profile_dir / "config.yaml"
     config = {}
     if config_path.exists():
@@ -463,7 +531,7 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
         except (OSError, YAMLError, UnicodeDecodeError):
             pass
 
-    _dev_sandbox(config, True)
+    _dev_sandbox(config, True, force=True)
     if cwd is not None:
         terminal = config.get("terminal")
         if not isinstance(terminal, dict):
@@ -485,6 +553,15 @@ def create_profile(home: Path, name: str, cwd: str | None = None) -> dict:
         if key in root_env and key not in prof_env:
             env_updates[key] = root_env[key]
     _update_env(profile_dir / ".env", env_updates)
+
+    if Path(HERMES_SOURCE).is_dir():
+        try:
+            if HERMES_SOURCE not in sys.path:
+                sys.path.insert(0, HERMES_SOURCE)
+            from hermes_cli.gateway_multiplex_served import notify_multiplexer_profiles_changed  # noqa: PLC0415
+            notify_multiplexer_profiles_changed(name)
+        except Exception:
+            pass
     return {"ok": True, "profile": name, "path": str(profile_dir), "cwd": cwd}
 
 
