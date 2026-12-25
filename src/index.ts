@@ -13,6 +13,7 @@ import { getSandbox } from "@cloudflare/sandbox";
 import { Hono } from "hono";
 import { AccessError, verifyAccessJwt, type AccessIdentity } from "./access";
 import { adminScreens, audit } from "./admin";
+import { resolveAntigravityAccess } from "./antigravity-access";
 import { syncTeamsToAiProxy } from "./ai-sync";
 import {
   appendFrameAncestors,
@@ -168,6 +169,7 @@ async function forwardDevSandbox(
   identity: AccessIdentity,
   path: string,
   request: Request,
+  extraHeaders?: Record<string, string>,
 ): Promise<Response> {
   if (!env.DEV_SANDBOX) {
     return Response.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, { status: 503 });
@@ -185,6 +187,11 @@ async function forwardDevSandbox(
   if (env.CODE_HOSTNAME) {
     headers.set("X-Sandbox-Code-Hostname", env.CODE_HOSTNAME);
   }
+  if (extraHeaders) {
+    for (const [k, v] of Object.entries(extraHeaders)) {
+      headers.set(k, v);
+    }
+  }
   const body = proxied.method === "GET" || proxied.method === "HEAD" ? undefined : await proxied.arrayBuffer();
   return env.DEV_SANDBOX.fetch(new Request(`https://dev-sandbox.internal${path}`, {
     method: request.method,
@@ -193,7 +200,7 @@ async function forwardDevSandbox(
   }));
 }
 
-app.get("/__af/code/status", (c) => forwardDevSandbox(c.env, c.get("identity"), "/status", c.req.raw));
+app.get("/__af/code/status", async (c) => withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/status", c.req.raw)));
 app.get("/__af/code/watchdog.js", () =>
   new Response(CODE_WATCHDOG_JS, {
     status: 200,
@@ -205,7 +212,10 @@ app.get("/__af/code/watchdog.js", () =>
 );
 
 app.post("/__af/code/wake", async (c) => {
-  const res = await forwardDevSandbox(c.env, c.get("identity"), "/code/wake", c.req.raw);
+  const agyAccess = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  const res = await forwardDevSandbox(c.env, c.get("identity"), "/code/wake", c.req.raw, {
+    "X-Sandbox-Antigravity-Allowed": agyAccess.allowed ? "1" : "0",
+  });
   if ((c.req.header("accept") ?? "").includes("text/html") && res.ok) {
     return c.redirect("/", 303);
   }
@@ -213,7 +223,7 @@ app.post("/__af/code/wake", async (c) => {
 });
 
 app.post("/__af/code/stop", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/stop", c.req.raw));
-app.get("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
+app.get("/__af/code/lease", async (c) => withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw)));
 app.post("/__af/code/lease", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
 app.post("/__af/code/activity", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/activity", c.req.raw));
 
@@ -231,12 +241,52 @@ function withNoStore(res: Response): Response {
   });
 }
 
-app.get("/__af/agy/status", async (c) => withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/status", c.req.raw)));
-app.post("/__af/agy/wake", async (c) => withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/agy/wake", c.req.raw)));
-app.post("/__af/agy/activity", (c) => forwardDevSandbox(c.env, c.get("identity"), "/agy/activity", c.req.raw));
-app.get("/__af/agy/lease", async (c) => withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw)));
-app.post("/__af/agy/lease", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
-app.post("/__af/agy/stop", (c) => forwardDevSandbox(c.env, c.get("identity"), "/code/stop", c.req.raw));
+function antigravityDeniedJson(): Response {
+  return Response.json(
+    {
+      ok: false,
+      allowed: false,
+      error: "Google Antigravity access is not enabled for your account. Ask an admin to enable it.",
+    },
+    { status: 403, headers: { "cache-control": "no-store" } },
+  );
+}
+
+app.get("/__af/agy/access", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  return c.json(access, 200, { "cache-control": "no-store" });
+});
+
+app.get("/__af/agy/status", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/status", c.req.raw));
+});
+app.post("/__af/agy/wake", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/agy/wake", c.req.raw));
+});
+app.post("/__af/agy/activity", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return forwardDevSandbox(c.env, c.get("identity"), "/agy/activity", c.req.raw);
+});
+app.get("/__af/agy/lease", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return withNoStore(await forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw));
+});
+app.post("/__af/agy/lease", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return forwardDevSandbox(c.env, c.get("identity"), "/code/lease", c.req.raw);
+});
+app.post("/__af/agy/stop", async (c) => {
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) return antigravityDeniedJson();
+  return forwardDevSandbox(c.env, c.get("identity"), "/code/stop", c.req.raw);
+});
 
 app.get("/__af/launch", (c) => {
   const url = new URL(c.req.url);
@@ -449,7 +499,7 @@ function forProxy(request: Request): Request {
 
 const handleAgyHubProxy = async (c: {
   env: Env;
-  get: (key: "identity") => AccessIdentity;
+  get: <K extends keyof Vars>(key: K) => Vars[K];
   req: { url: string; method: string; raw: Request; header: (name: string) => string | undefined };
   text: (body: string, status?: 403 | 404) => Response;
   json: (body: unknown, status?: 503) => Response;
@@ -461,6 +511,13 @@ const handleAgyHubProxy = async (c: {
   }
   if (!c.env.DEV_SANDBOX) {
     return c.json({ error: "dev sandbox feature is off (no DEV_SANDBOX binding)" }, 503);
+  }
+  const access = await resolveAntigravityAccess(c.env, c.get("identity"), c.get("jwt"));
+  if (!access.allowed) {
+    return new Response("Forbidden: Google Antigravity access is not enabled for your account.", {
+      status: 403,
+      headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" },
+    });
   }
   if (url.pathname === "/agy-hub" && c.req.method === "GET") {
     return c.redirect(`/agy-hub/${url.search}`, 302);
@@ -580,6 +637,10 @@ app.all("*", async (c) => {
     headers.set("X-Sandbox-Code-Hostname", c.env.CODE_HOSTNAME);
     headers.set("X-Sandbox-Surface", "code");
     headers.set("X-Sandbox-May-Start", documentLoad && !proxyPath ? "1" : "0");
+    if (documentLoad && !proxyPath) {
+      const agyAccess = await resolveAntigravityAccess(c.env, identity, c.get("jwt"));
+      headers.set("X-Sandbox-Antigravity-Allowed", agyAccess.allowed ? "1" : "0");
+    }
     const res = await c.env.DEV_SANDBOX.fetch(new Request(proxied, { headers }));
     if (res.status === 503 && documentLoad && !proxyPath) {
       const body = await res.clone().json<{ state?: string; step?: string; reason?: string }>().catch(() => null);

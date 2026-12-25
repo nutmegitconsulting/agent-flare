@@ -127,7 +127,7 @@ function Control() {
       setStatus(null)
     }
     try {
-      const devRes = await fetch('/__af/agy/status', { cache: 'no-store' })
+      const devRes = await fetch('/__af/code/status', { cache: 'no-store' })
       if (devRes.ok) {
         setDevAvailable(true)
         setDevStatus(await devRes.json())
@@ -170,7 +170,7 @@ function Control() {
     setError('')
     try {
       const tasks = [send('/__af/lease', { hours })]
-      if (devIsAwake) tasks.push(send('/__af/agy/lease', { hours }).catch(() => {}))
+      if (devIsAwake) tasks.push(send('/__af/code/lease', { hours }).catch(() => {}))
       await Promise.all(tasks)
       setOpen(false)
       refresh()
@@ -182,7 +182,7 @@ function Control() {
   const wakeDev = async () => {
     setError('')
     try {
-      await send('/__af/agy/wake', null)
+      await send('/__af/code/wake', null)
       setOpen(false)
       refresh()
     } catch {
@@ -194,7 +194,7 @@ function Control() {
     setError('')
     try {
       if (devIsAwake) {
-        await send('/__af/agy/stop', null).catch(() => {})
+        await send('/__af/code/stop', null).catch(() => {})
       }
       await send('/__af/lease/stop', null)
       setOpen(false)
@@ -654,7 +654,7 @@ function withDarkHostTheme(url) {
 }
 
 function AgyHubPage() {
-  const [phase, setPhase] = useState('checking') // checking | starting | ready | parked | error
+  const [phase, setPhase] = useState('checking') // checking | denied | starting | ready | parked | error
   const [hubUrl, setHubUrl] = useState('')
   const [error, setError] = useState('')
   const iframeRef = useRef(null)
@@ -687,6 +687,10 @@ function AgyHubPage() {
       const res = await fetch('/__af/agy/wake', { method: 'POST', cache: 'no-store' })
       const data = await res.json().catch(() => null)
       if (!mountedRef.current) return
+      if (res.status === 403) {
+        setPhase('denied')
+        return
+      }
       if (!res.ok || !data?.ok || !data?.hubUrl) {
         setError((data && data.error) || `Failed to start Google Antigravity (${res.status}).`)
         setPhase('error')
@@ -732,8 +736,19 @@ function AgyHubPage() {
 
     const init = async () => {
       try {
+        const accessRes = await fetch('/__af/agy/access', { cache: 'no-store' })
+        if (!active) return
+        const accessData = accessRes.ok ? await accessRes.json().catch(() => null) : null
+        if (!accessRes.ok || !accessData?.allowed) {
+          setPhase('denied')
+          return
+        }
         const res = await fetch('/__af/agy/status', { cache: 'no-store' })
         if (!active) return
+        if (res.status === 403) {
+          setPhase('denied')
+          return
+        }
         if (!res.ok) {
           const data = await res.json().catch(() => null)
           setError((data && data.error) || `Dev sandbox unavailable (${res.status}).`)
@@ -806,6 +821,29 @@ function AgyHubPage() {
     })
   }
 
+  if (phase === 'denied') {
+    return jsxs('div', {
+      style: overlayStyle,
+      children: [
+        jsx('h2', {
+          children: 'Google Antigravity access is not enabled',
+          style: { fontSize: 20, fontWeight: 600, margin: 0 }
+        }),
+        jsx('p', {
+          children:
+            'Ask an administrator to enable Google Antigravity for your account or team in the Agent Flare admin panel.',
+          style: { color: '#8b8b93', fontSize: 14, margin: 0, maxWidth: 460 }
+        }),
+        jsx('button', {
+          children: 'Check again',
+          onClick: () => location.reload(),
+          style: { ...BTN_SECONDARY, minHeight: 40, padding: '8px 16px' },
+          type: 'button'
+        })
+      ]
+    })
+  }
+
   if (phase === 'parked') {
     return jsxs('div', {
       style: overlayStyle,
@@ -871,12 +909,19 @@ export default {
         data: { path: '/af-agy' },
         render: () => jsx(AgyHubPage, {})
       })
-      ctx.register({
-        area: SIDEBAR_NAV_AREA,
-        id: 'agy-hub-nav',
-        order: 55,
-        data: { codicon: 'sparkle', label: 'Google Antigravity', path: '/af-agy' }
-      })
+      fetch('/__af/agy/access', { cache: 'no-store' })
+        .then(res => (res.ok ? res.json() : null))
+        .then(data => {
+          if (data?.allowed === true) {
+            ctx.register({
+              area: SIDEBAR_NAV_AREA,
+              id: 'agy-hub-nav',
+              order: 55,
+              data: { codicon: 'sparkle', label: 'Google Antigravity', path: '/af-agy' }
+            })
+          }
+        })
+        .catch(() => {})
       ctx.register({
         area: ROUTES_AREA,
         id: 'profiles-page',

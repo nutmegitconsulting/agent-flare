@@ -855,20 +855,118 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(seenPaths).toContain("/admin/sync-teams");
   });
 
-  it("handles /__af/agy/* control routes with no-store wake and X-Sandbox-User-Sub", async () => {
+  it("denies /__af/agy/* and /agy-hub/* by default while keeping /__af/code/* and /__af/agy/access working", async () => {
+    const seen: Request[] = [];
+    const env = {
+      ...makeEnv(async (req) => {
+        seen.push(req);
+        return Response.json({ ok: true });
+      }),
+      AF_HOSTNAME: "agents.example.com",
+      BACKUP_BUCKET: { get: async () => null },
+    };
+
+    const accessRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/agy/access", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(accessRes.status).toBe(200);
+    expect(accessRes.headers.get("cache-control")).toBe("no-store");
+    expect(await accessRes.json()).toEqual({ allowed: false, source: "none", role: null });
+
+    for (const [method, path] of [
+      ["GET", "/__af/agy/status"],
+      ["POST", "/__af/agy/wake"],
+      ["POST", "/__af/agy/activity"],
+      ["GET", "/__af/agy/lease"],
+      ["POST", "/__af/agy/lease"],
+      ["POST", "/__af/agy/stop"],
+      ["GET", "/agy-hub"],
+      ["GET", "/agy-hub/"],
+      ["GET", "/agy-hub/ws"],
+    ] as const) {
+      const headers: Record<string, string> = { "Cf-Access-Jwt-Assertion": token };
+      if (method === "POST") headers.Origin = "https://agents.example.com";
+      if (path === "/agy-hub/ws") {
+        headers.Upgrade = "websocket";
+        headers.Origin = "https://agents.example.com";
+      }
+      const res = await worker.fetch(
+        new Request(`https://agents.example.com${path}`, { method, headers }),
+        env as never,
+        {} as never,
+      );
+      expect(res.status, `${method} ${path}`).toBe(403);
+      expect(res.headers.get("cache-control")).toBe("no-store");
+    }
+    expect(seen).toHaveLength(0);
+
+    // Unified chip routes via /__af/code/* still work for non-Antigravity users
+    const codeStatusRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/code/status", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(codeStatusRes.status).toBe(200);
+    expect(codeStatusRes.headers.get("cache-control")).toBe("no-store");
+
+    // CODE_HOSTNAME document load stamps X-Sandbox-Antigravity-Allowed: 0; non-document omits it
+    await worker.fetch(
+      new Request("https://code.example.com/", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "text/html", "Sec-Fetch-Mode": "navigate" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(seen[seen.length - 1].headers.get("X-Sandbox-Antigravity-Allowed")).toBe("0");
+
+    await worker.fetch(
+      new Request("https://code.example.com/static/app.js", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(seen[seen.length - 1].headers.get("X-Sandbox-Antigravity-Allowed")).toBeNull();
+  });
+
+  it("handles /__af/agy/* control routes with no-store wake and X-Sandbox-User-Sub when enabled", async () => {
     agentSandboxCalls.length = 0;
     const seen: Request[] = [];
-    const env = makeEnv(async (req) => {
-      seen.push(req);
-      const p = new URL(req.url).pathname;
-      if (p === "/agy/wake") {
-        return Response.json(
-          { ok: true, hub_running: true, hubUrl: "/agy-hub/#t=secret" },
-          { headers: { "cache-control": "public, max-age=3600" } },
-        );
-      }
-      return Response.json({ ok: true, path: p });
-    });
+    const env = {
+      ...makeEnv(async (req) => {
+        seen.push(req);
+        const p = new URL(req.url).pathname;
+        if (p === "/agy/wake") {
+          return Response.json(
+            { ok: true, hub_running: true, hubUrl: "/agy-hub/#t=secret" },
+            { headers: { "cache-control": "public, max-age=3600" } },
+          );
+        }
+        return Response.json({ ok: true, path: p });
+      }),
+      BACKUP_BUCKET: {
+        get: async (key: string) =>
+          key === "config/antigravity-access.json"
+            ? { json: async () => ({ roles: [], users: ["alice@example.com"] }) }
+            : null,
+      },
+    };
+
+    const accessRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/agy/access", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(accessRes.status).toBe(200);
+    expect(await accessRes.json()).toEqual({ allowed: true, source: "user", role: null });
 
     const statusRes = await worker.fetch(
       new Request("https://agents.example.com/__af/agy/status", {
@@ -906,9 +1004,19 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     );
     expect(actRes.status).toBe(200);
     expect(new URL(seen[2].url).pathname).toBe("/agy/activity");
+
+    // CODE_HOSTNAME document load stamps X-Sandbox-Antigravity-Allowed: 1 when allowed
+    await worker.fetch(
+      new Request("https://code.example.com/", {
+        headers: { "Cf-Access-Jwt-Assertion": token, Accept: "text/html", "Sec-Fetch-Mode": "navigate" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(seen[seen.length - 1].headers.get("X-Sandbox-Antigravity-Allowed")).toBe("1");
   });
 
-  it("proxies /agy-hub/* with CSRF, WS Origin check, X-Frame-Options strip, CSP rewrite, and CODE_HOSTNAME isolation", async () => {
+  it("proxies /agy-hub/* with CSRF, WS Origin check, X-Frame-Options strip, CSP rewrite, and CODE_HOSTNAME isolation when enabled by role", async () => {
     agentSandboxCalls.length = 0;
     const seen: Request[] = [];
     const env = {
@@ -933,6 +1041,17 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
         );
       }),
       AF_HOSTNAME: "agents.example.com",
+      BACKUP_BUCKET: {
+        get: async (key: string) => {
+          if (key === "config/antigravity-access.json") {
+            return { json: async () => ({ roles: ["eng"], users: [] }) };
+          }
+          if (key === "config/assignments.json") {
+            return { json: async () => ({ users: { "alice@example.com": "eng" } }) };
+          }
+          return null;
+        },
+      },
     };
 
     // Redirect bare /agy-hub -> /agy-hub/
