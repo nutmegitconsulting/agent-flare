@@ -94,7 +94,7 @@ try {
   await navItem.click();
   await page.waitForSelector('iframe[title="Google Antigravity"]', { timeout: 60_000 });
   await page.waitForTimeout(8_000);
-  const agyFrame = page.frames().find((f) => f.url().includes("/agy-hub/"));
+  const agyFrame = page.frames().find((f) => f !== page.mainFrame() && f.url().startsWith(`https://${host}/`));
   if (!agyFrame) {
     const seen = page.frames().map((f) => f.url().split("#")[0]).join(" | ");
     throw new Error(`agy-hub iframe not found (frames: ${seen})`);
@@ -104,6 +104,9 @@ try {
   console.log("agy-hub iframe title:", frameTitle);
   const frameBodyText = await agyFrame.evaluate(() => document.body?.innerText?.slice(0, 300) || "").catch(() => "");
   console.log("agy-hub iframe body preview:", JSON.stringify(frameBodyText));
+  if (/^\s*Not Found\s*$/i.test(frameBodyText) || !frameBodyText.trim()) {
+    errors.push(`Unexpected agy-hub iframe content: ${JSON.stringify(frameBodyText)}`);
+  }
   if (screenshotDir) {
     await page.screenshot({ path: join(screenshotDir, "hermes-agy-hub.png") });
   }

@@ -1000,7 +1000,7 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     const html = await htmlRes.text();
     expect(html).toContain('src="/agy-hub/main.js"');
     expect(html).toContain("window.__afProxyShim");
-    expect(html).not.toContain("history.replaceState");
+    expect(html).toContain("history.replaceState");
     expect(seen[0].headers.get("X-Sandbox-Surface")).toBe("agy-hub");
     expect(seen[0].headers.get("X-Sandbox-May-Start")).toBe("0");
     expect(seen[0].headers.get("X-Sandbox-User-Sub")).toBe("User-1");

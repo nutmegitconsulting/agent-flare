@@ -528,7 +528,7 @@ const handleAgyHubProxy = async (c: {
     outHeaders.delete("content-encoding");
     return new Response(
       rewriteProxyHtml(html, "/agy-hub", outHeaders.get("content-security-policy"), {
-        replaceHistoryInIframe: false,
+        replaceHistoryInIframe: true,
       }),
       {
         status: res.status,
