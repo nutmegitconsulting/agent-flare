@@ -83,7 +83,7 @@ interface StoredIdentity extends AccessIdentity {
 }
 
 const IDLE_KEY = "idle";
-const IDLE_DEFAULT_MS = 30 * 60_000;
+const IDLE_DEFAULT_MS = 60 * 60_000;
 /** Longer than a container takes to exit after SIGTERM. Only matters if the stop never arrives. */
 const STOP_WAIT_MS = 2 * 60_000;
 
@@ -476,6 +476,39 @@ export class AgentSandbox extends Sandbox<Env> {
   // ---------------------------------------------------------------------------
   // Snapshots
   // ---------------------------------------------------------------------------
+
+  /**
+   * Forwards an authenticated Kanban API request to Hermes on WEBAPP_PORT without ever waking
+   * a parked or asleep container. Active calls refresh the idle clock (noteUserAction(true))
+   * so Hermes does not sleep while Antigravity is orchestrating Kanban work.
+   */
+  async kanbanFetch(
+    pathWithQuery: string,
+    init: { method: string; headers: Record<string, string>; body?: ArrayBuffer | null },
+  ): Promise<Response> {
+    if (await this.ctx.storage.get<boolean>(PARKED_KEY)) {
+      return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+    }
+    if (this.stopping || !(await this.isRunning())) {
+      return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+    }
+    if (!this.ready) {
+      if (!(await this.hasReadyFile())) {
+        return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+      }
+      this.ready = true;
+    }
+    this.lastUserActivity = Date.now();
+    await this.noteUserAction(true);
+    const reqInit: RequestInit = {
+      method: init.method,
+      headers: init.headers,
+    };
+    if (init.body != null && init.method !== "GET" && init.method !== "HEAD") {
+      reqInit.body = init.body;
+    }
+    return this.containerFetch(new Request(`http://localhost${pathWithQuery}`, reqInit), WEBAPP_PORT);
+  }
 
   /** List existing Hermes profiles and their DevSandbox wiring state. */
   async listProfiles(): Promise<{

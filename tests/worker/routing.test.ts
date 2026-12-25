@@ -854,4 +854,167 @@ describe("Dual-subdomain routing & /__af/code/* routes", () => {
     expect(syncRes.headers.get("location")).toBe("/__af/admin/ai/teams?synced=1");
     expect(seenPaths).toContain("/admin/sync-teams");
   });
+
+  it("handles /__af/agy/* control routes with no-store wake and X-Sandbox-User-Sub", async () => {
+    agentSandboxCalls.length = 0;
+    const seen: Request[] = [];
+    const env = makeEnv(async (req) => {
+      seen.push(req);
+      const p = new URL(req.url).pathname;
+      if (p === "/agy/wake") {
+        return Response.json(
+          { ok: true, hub_running: true, hubUrl: "/agy-hub/#t=secret" },
+          { headers: { "cache-control": "public, max-age=3600" } },
+        );
+      }
+      return Response.json({ ok: true, path: p });
+    });
+
+    const statusRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/agy/status", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(statusRes.status).toBe(200);
+    expect(statusRes.headers.get("cache-control")).toBe("no-store");
+    expect(seen[0].headers.get("X-Sandbox-User-Sub")).toBe("User-1");
+    expect(agentSandboxCalls).toHaveLength(0);
+
+    const wakeRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/agy/wake", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(wakeRes.status).toBe(200);
+    expect(wakeRes.headers.get("cache-control")).toBe("no-store");
+    expect(await wakeRes.json()).toEqual({ ok: true, hub_running: true, hubUrl: "/agy-hub/#t=secret" });
+    expect(new URL(seen[1].url).pathname).toBe("/agy/wake");
+
+    const actRes = await worker.fetch(
+      new Request("https://agents.example.com/__af/agy/activity", {
+        method: "POST",
+        headers: { "Cf-Access-Jwt-Assertion": token, Origin: "https://agents.example.com" },
+        body: JSON.stringify({ at: Date.now() }),
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(actRes.status).toBe(200);
+    expect(new URL(seen[2].url).pathname).toBe("/agy/activity");
+  });
+
+  it("proxies /agy-hub/* with CSRF, WS Origin check, X-Frame-Options strip, CSP rewrite, and CODE_HOSTNAME isolation", async () => {
+    agentSandboxCalls.length = 0;
+    const seen: Request[] = [];
+    const env = {
+      ...makeEnv(async (req) => {
+        seen.push(req);
+        const p = new URL(req.url).pathname;
+        if (p === "/style.css") {
+          return new Response("body{background:url(/bg.png)}", {
+            headers: { "content-type": "text/css" },
+          });
+        }
+        return new Response(
+          '<!doctype html><html><head></head><body><script src="/main.js"></script></body></html>',
+          {
+            status: 200,
+            headers: {
+              "content-type": "text/html; charset=utf-8",
+              "x-frame-options": "DENY",
+              "content-security-policy": "frame-ancestors 'none'; img-src 'self'",
+            },
+          },
+        );
+      }),
+      AF_HOSTNAME: "agents.example.com",
+    };
+
+    // Redirect bare /agy-hub -> /agy-hub/
+    const redir = await worker.fetch(
+      new Request("https://agents.example.com/agy-hub", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(redir.status).toBe(302);
+    expect(redir.headers.get("location")).toBe("/agy-hub/");
+
+    // Reject on CODE_HOSTNAME
+    const codeHostRes = await worker.fetch(
+      new Request("https://code.example.com/agy-hub/", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(codeHostRes.status).toBe(404);
+
+    // Reject cross-origin WS upgrade
+    const badWs = await worker.fetch(
+      new Request("https://agents.example.com/agy-hub/ws", {
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Upgrade: "websocket",
+          Origin: "https://evil.example.com",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(badWs.status).toBe(403);
+
+    // Reject cross-origin POST (CSRF)
+    const badPost = await worker.fetch(
+      new Request("https://agents.example.com/agy-hub/rpc", {
+        method: "POST",
+        headers: {
+          "Cf-Access-Jwt-Assertion": token,
+          Origin: "https://evil.example.com",
+        },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(badPost.status).toBe(403);
+
+    // Valid HTML request
+    const htmlRes = await worker.fetch(
+      new Request("https://agents.example.com/agy-hub/", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(htmlRes.status).toBe(200);
+    expect(htmlRes.headers.get("x-frame-options")).toBeNull();
+    expect(htmlRes.headers.get("content-security-policy")).toBe(
+      "frame-ancestors https://agents.example.com; img-src 'self'",
+    );
+    const html = await htmlRes.text();
+    expect(html).toContain('src="/agy-hub/main.js"');
+    expect(html).toContain("window.__afProxyShim");
+    expect(html).not.toContain("history.replaceState");
+    expect(seen[0].headers.get("X-Sandbox-Surface")).toBe("agy-hub");
+    expect(seen[0].headers.get("X-Sandbox-May-Start")).toBe("0");
+    expect(seen[0].headers.get("X-Sandbox-User-Sub")).toBe("User-1");
+    expect(new URL(seen[0].url).pathname).toBe("/");
+    expect(agentSandboxCalls).toHaveLength(0);
+
+    // CSS rewrite
+    const cssRes = await worker.fetch(
+      new Request("https://agents.example.com/agy-hub/style.css", {
+        headers: { "Cf-Access-Jwt-Assertion": token },
+      }),
+      env as never,
+      {} as never,
+    );
+    expect(await cssRes.text()).toContain("url(/agy-hub/bg.png)");
+  });
 });
