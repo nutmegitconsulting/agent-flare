@@ -1,7 +1,7 @@
 // Agent Flare's container control: a chip in Hermes's status bar. A plain Hermes desktop plugin, installed into
 // HERMES_HOME at boot. It only talks to the Worker's /__af/lease routes, where the lease and its expiry live.
 // Any failure means no chip, and Hermes carries on.
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import * as pluginSdk from '@hermes/plugin-sdk'
 
@@ -78,12 +78,19 @@ function countdown(at, now) {
   return minutes > 90 ? `${Math.round(minutes / 60)}h` : `${minutes}m`
 }
 
+function devActive(dev) {
+  return Boolean(dev && dev.running && !dev.parked)
+}
+
 // Colour is never the only signal: the text and the screen-reader label say the same thing.
-function view(status, now) {
+function view(status, dev, now) {
   if (status.state !== 'awake') return { color: RED, name: 'Stopped', text: 'Stopped, tap to restart' }
-  const at = stopTime(status)
-  const leased = status.reason === 'lease'
-  const active = (leased && !status.warn) || (!status.warn && now - lastInput < ACTIVE_MS)
+  const hAt = stopTime(status)
+  const dAt = devActive(dev) ? dev.lease?.stopsAt ?? null : null
+  const at = hAt && dAt ? Math.min(hAt, dAt) : hAt ?? dAt
+  const warn = Boolean(status.warn || (devActive(dev) && dev.lease?.warn))
+  const leased = status.reason === 'lease' || (devActive(dev) && dev.lease?.reason === 'lease')
+  const active = (leased && !warn) || (!warn && now - lastInput < ACTIVE_MS)
   return { color: active ? GREEN : ORANGE, name: active ? 'Active' : 'Idle', text: at ? countdown(at, now) : '\u2013' }
 }
 
@@ -93,11 +100,21 @@ function detail(status) {
   return status.idleAt ? `Sleeps at ${time(status.idleAt)} unless you tap or type, or an agent is working.` : 'Sleeps when idle.'
 }
 
+function devDetail(dev, now) {
+  if (!devActive(dev)) return dev?.parked ? 'Asleep' : 'Stopped'
+  const at = dev.lease?.stopsAt
+  if (!at) return 'Awake'
+  const suffix = dev.lease?.reason === 'lease' ? ' (leased)' : ''
+  return `${countdown(at, now)}${suffix}`
+}
+
 const ROW = { background: 'none', border: 0, color: 'inherit', cursor: 'pointer', display: 'block', font: 'inherit',
   minHeight: 44, padding: '0 14px', textAlign: 'left', width: '100%' }
 
 function Control() {
   const [status, setStatus] = useState(null)
+  const [devStatus, setDevStatus] = useState(null)
+  const [devAvailable, setDevAvailable] = useState(false)
   const [open, setOpen] = useState(false)
   const [error, setError] = useState('')
   const [now, setNow] = useState(Date.now())
@@ -108,6 +125,19 @@ function Control() {
       setStatus(response.ok ? await response.json() : null)
     } catch {
       setStatus(null)
+    }
+    try {
+      const devRes = await fetch('/__af/agy/status', { cache: 'no-store' })
+      if (devRes.ok) {
+        setDevAvailable(true)
+        setDevStatus(await devRes.json())
+      } else {
+        setDevAvailable(false)
+        setDevStatus(null)
+      }
+    } catch {
+      setDevAvailable(false)
+      setDevStatus(null)
     }
   }
 
@@ -133,14 +163,42 @@ function Control() {
 
   if (!status) return null
 
-  const shown = view(status, now)
+  const shown = view(status, devStatus, now)
+  const devIsAwake = devActive(devStatus)
 
-  const act = (path, body, after) => async () => {
+  const keepAwakeBoth = hours => async () => {
     setError('')
     try {
-      await send(path, body)
+      const tasks = [send('/__af/lease', { hours })]
+      if (devIsAwake) tasks.push(send('/__af/agy/lease', { hours }).catch(() => {}))
+      await Promise.all(tasks)
       setOpen(false)
-      after ? after() : refresh()
+      refresh()
+    } catch {
+      setError("That didn't work. Your agent is still running.")
+    }
+  }
+
+  const wakeDev = async () => {
+    setError('')
+    try {
+      await send('/__af/agy/wake', null)
+      setOpen(false)
+      refresh()
+    } catch {
+      setError('Could not wake Dev Sandbox.')
+    }
+  }
+
+  const stopBoth = async () => {
+    setError('')
+    try {
+      if (devIsAwake) {
+        await send('/__af/agy/stop', null).catch(() => {})
+      }
+      await send('/__af/lease/stop', null)
+      setOpen(false)
+      refresh()
     } catch {
       setError("That didn't work. Your agent is still running.")
     }
@@ -169,12 +227,33 @@ function Control() {
       open && jsxs('div', {
         style: { background: 'var(--ui-sidebar-surface-background, #111)', border: '1px solid rgba(128,128,128,.4)',
           borderRadius: 8, bottom: 28, color: 'var(--ui-text-primary, inherit)', fontSize: 14, maxWidth: 'calc(100vw - 16px)',
-          padding: '6px 0', position: 'fixed', right: 8, width: 240, zIndex: 1000 },
+          padding: '6px 0', position: 'fixed', right: 8, width: 256, zIndex: 1000 },
         children: [
           jsx('div', { children: error || detail(status), style: { fontSize: 12, opacity: 0.75, padding: '6px 14px' } }),
-          row('Keep awake 1 hour', act('/__af/lease', { hours: 1 })),
-          row('Keep awake 2 hours', act('/__af/lease', { hours: 2 })),
-          row('Stop', act('/__af/lease/stop', null))
+          devAvailable && jsxs('div', {
+            style: { borderTop: '1px solid rgba(128,128,128,.2)', borderBottom: '1px solid rgba(128,128,128,.2)',
+              fontSize: 12, margin: '4px 0', padding: '6px 14px' },
+            children: [
+              jsxs('div', {
+                style: { display: 'flex', justifyContent: 'space-between', marginBottom: 2 },
+                children: [
+                  jsx('span', { children: 'Hermes', style: { opacity: 0.7 } }),
+                  jsx('span', { children: stopTime(status) ? countdown(stopTime(status), now) : 'Awake' })
+                ]
+              }),
+              jsxs('div', {
+                style: { display: 'flex', justifyContent: 'space-between' },
+                children: [
+                  jsx('span', { children: 'Dev Sandbox', style: { opacity: 0.7 } }),
+                  jsx('span', { children: devDetail(devStatus, now) })
+                ]
+              })
+            ]
+          }),
+          row('Keep awake 1 hour', keepAwakeBoth(1)),
+          row('Keep awake 2 hours', keepAwakeBoth(2)),
+          devAvailable && !devIsAwake && row('Wake Dev Sandbox', wakeDev),
+          row('Stop', stopBoth)
         ]
       })
     ]
@@ -552,12 +631,252 @@ function ProfilesPage() {
   })
 }
 
+const AGY_NORMAL_POLL_MS = 15_000
+const AGY_STOPPING_POLL_MS = 2_000
+let lastAgyActivityReport = 0
+function reportDualActivity() {
+  report()
+  const now = Date.now()
+  if (now - lastAgyActivityReport < REPORT_MS) return
+  lastAgyActivityReport = now
+  fetch('/__af/agy/activity', {
+    body: JSON.stringify({ at: now }),
+    headers: { 'content-type': 'application/json' },
+    method: 'POST'
+  }).catch(() => {})
+}
+
+function withDarkHostTheme(url) {
+  if (!url || url.includes('hostTheme=')) return url
+  if (url.includes('?')) return url.replace('?', '?hostTheme=dark&')
+  if (url.includes('#')) return url.replace('#', '?hostTheme=dark#')
+  return `${url}?hostTheme=dark`
+}
+
+function AgyHubPage() {
+  const [phase, setPhase] = useState('checking') // checking | starting | ready | parked | error
+  const [hubUrl, setHubUrl] = useState('')
+  const [error, setError] = useState('')
+  const iframeRef = useRef(null)
+  const iframeCleanupRef = useRef(null)
+  const pollRef = useRef(null)
+  const mountedRef = useRef(true)
+
+  const clearPoll = () => {
+    if (pollRef.current) {
+      clearTimeout(pollRef.current)
+      pollRef.current = null
+    }
+  }
+
+  const detachIframeListeners = () => {
+    if (iframeCleanupRef.current) {
+      try {
+        iframeCleanupRef.current()
+      } catch {}
+      iframeCleanupRef.current = null
+    }
+  }
+
+  const wake = async () => {
+    setError('')
+    setPhase('starting')
+    detachIframeListeners()
+    setHubUrl('')
+    try {
+      const res = await fetch('/__af/agy/wake', { method: 'POST', cache: 'no-store' })
+      const data = await res.json().catch(() => null)
+      if (!mountedRef.current) return
+      if (!res.ok || !data?.ok || !data?.hubUrl) {
+        setError((data && data.error) || `Failed to start Google Antigravity (${res.status}).`)
+        setPhase('error')
+        return
+      }
+      reportDualActivity()
+      setHubUrl(withDarkHostTheme(data.hubUrl))
+      setPhase('ready')
+    } catch {
+      if (!mountedRef.current) return
+      setError('Could not reach Google Antigravity. Please try again.')
+      setPhase('error')
+    }
+  }
+
+  useEffect(() => {
+    mountedRef.current = true
+    let active = true
+
+    const schedulePoll = delay => {
+      clearPoll()
+      pollRef.current = setTimeout(pollStatus, delay)
+    }
+
+    const pollStatus = async () => {
+      if (!active) return
+      let nextDelay = AGY_NORMAL_POLL_MS
+      try {
+        const res = await fetch('/__af/agy/status', { cache: 'no-store' })
+        if (!active) return
+        if (res.ok) {
+          const data = await res.json().catch(() => null)
+          if (data?.parked === true || data?.hub_running === false) {
+            detachIframeListeners()
+            setHubUrl('')
+            setPhase(prev => (prev === 'starting' ? prev : 'parked'))
+          }
+          if (data?.stopping === true) nextDelay = AGY_STOPPING_POLL_MS
+        }
+      } catch {}
+      if (active) schedulePoll(nextDelay)
+    }
+
+    const init = async () => {
+      try {
+        const res = await fetch('/__af/agy/status', { cache: 'no-store' })
+        if (!active) return
+        if (!res.ok) {
+          const data = await res.json().catch(() => null)
+          setError((data && data.error) || `Dev sandbox unavailable (${res.status}).`)
+          setPhase('error')
+          return
+        }
+        const data = await res.json().catch(() => null)
+        if (data?.parked === true) {
+          setPhase('parked')
+          schedulePoll(AGY_NORMAL_POLL_MS)
+          return
+        }
+        await wake()
+        if (active) schedulePoll(AGY_NORMAL_POLL_MS)
+      } catch {
+        if (!active) return
+        setError('Could not check Google Antigravity status.')
+        setPhase('error')
+      }
+    }
+
+    init()
+    return () => {
+      active = false
+      mountedRef.current = false
+      clearPoll()
+      detachIframeListeners()
+    }
+  }, [])
+
+  const onIframeLoad = () => {
+    detachIframeListeners()
+    try {
+      const doc = iframeRef.current?.contentWindow?.document
+      if (!doc) return
+      const handler = () => reportDualActivity()
+      doc.addEventListener('pointerdown', handler, { capture: true, passive: true })
+      doc.addEventListener('keydown', handler, { capture: true, passive: true })
+      iframeCleanupRef.current = () => {
+        doc.removeEventListener('pointerdown', handler, { capture: true })
+        doc.removeEventListener('keydown', handler, { capture: true })
+      }
+    } catch {}
+  }
+
+  const overlayStyle = {
+    alignItems: 'center',
+    background: '#0d1015',
+    color: '#ececf0',
+    display: 'flex',
+    flexDirection: 'column',
+    fontFamily: 'system-ui, -apple-system, BlinkMacSystemFont, sans-serif',
+    gap: 12,
+    height: '100%',
+    justifyContent: 'center',
+    padding: 24,
+    textAlign: 'center',
+    width: '100%',
+    boxSizing: 'border-box'
+  }
+
+  if (phase === 'ready' && hubUrl) {
+    return jsx('iframe', {
+      allow: 'clipboard-read; clipboard-write',
+      onLoad: onIframeLoad,
+      ref: iframeRef,
+      src: hubUrl,
+      style: { border: 0, display: 'block', height: '100%', width: '100%' },
+      title: 'Google Antigravity'
+    })
+  }
+
+  if (phase === 'parked') {
+    return jsxs('div', {
+      style: overlayStyle,
+      children: [
+        jsx('h2', { children: 'Google Antigravity is asleep', style: { fontSize: 20, fontWeight: 600, margin: 0 } }),
+        jsx('p', {
+          children: 'Your workspace was saved. Wake it whenever you are ready to continue.',
+          style: { color: '#8b8b93', fontSize: 14, margin: '0 0 8px', maxWidth: 420 }
+        }),
+        jsx('button', {
+          children: 'Wake Google Antigravity',
+          onClick: wake,
+          style: { ...BTN_PRIMARY, color: '#111', minHeight: 44, padding: '10px 20px' },
+          type: 'button'
+        })
+      ]
+    })
+  }
+
+  if (phase === 'error') {
+    return jsxs('div', {
+      style: overlayStyle,
+      children: [
+        jsx('h2', { children: 'Google Antigravity could not start', style: { fontSize: 18, fontWeight: 600, margin: 0 } }),
+        jsx('p', {
+          children: error || 'Unexpected error.',
+          style: { color: '#f48771', fontSize: 13, margin: '0 0 8px', maxWidth: 460 }
+        }),
+        jsx('button', {
+          children: 'Try again',
+          onClick: wake,
+          style: { ...BTN_PRIMARY, color: '#111', minHeight: 44, padding: '10px 20px' },
+          type: 'button'
+        })
+      ]
+    })
+  }
+
+  return jsxs('div', {
+    style: overlayStyle,
+    children: [
+      jsx('h2', {
+        children: phase === 'checking' ? 'Loading Google Antigravity\u2026' : 'Starting Google Antigravity\u2026',
+        style: { fontSize: 18, fontWeight: 600, margin: 0 }
+      }),
+      jsx('p', {
+        children: 'Waking your dev sandbox and starting the workspace. This can take a moment on a cold start.',
+        style: { color: '#8b8b93', fontSize: 13, margin: 0, maxWidth: 420 }
+      })
+    ]
+  })
+}
+
 export default {
   id: 'agent-flare',
   name: 'Agent Flare',
   register(ctx) {
     ctx.register({ area: 'statusBar.right', id: 'container', order: -100, render: () => jsx(Control, {}) })
     if (SIDEBAR_NAV_AREA && ROUTES_AREA) {
+      ctx.register({
+        area: ROUTES_AREA,
+        id: 'agy-hub-page',
+        data: { path: '/af-agy' },
+        render: () => jsx(AgyHubPage, {})
+      })
+      ctx.register({
+        area: SIDEBAR_NAV_AREA,
+        id: 'agy-hub-nav',
+        order: 55,
+        data: { codicon: 'sparkle', label: 'Google Antigravity', path: '/af-agy' }
+      })
       ctx.register({
         area: ROUTES_AREA,
         id: 'profiles-page',

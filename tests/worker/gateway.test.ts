@@ -1,12 +1,31 @@
 import { describe, expect, it, vi } from "vitest";
 
+const kanbanCalls: Array<{ name: string; pathWithQuery: string; init: { method: string; headers: Record<string, string>; body?: ArrayBuffer | null } }> = [];
+let kanbanReply: () => Response = () => Response.json({ ok: true });
+
 vi.mock("cloudflare:workers", () => ({
   WorkerEntrypoint: class {
     constructor(public ctx: unknown, public env: unknown) {}
   },
 }));
 
-const { SandboxGateway, AiProxyGateway, sandboxKeyFor } = await import("../../src/gateway");
+vi.mock("@cloudflare/sandbox", () => ({
+  getSandbox: (_ns: unknown, name: string) => ({
+    kanbanFetch: async (pathWithQuery: string, init: { method: string; headers: Record<string, string>; body?: ArrayBuffer | null }) => {
+      kanbanCalls.push({ name, pathWithQuery, init });
+      return kanbanReply();
+    },
+  }),
+}));
+
+const {
+  SandboxGateway,
+  AiProxyGateway,
+  KanbanGateway,
+  mintWebappS2sToken,
+  normalizeKanbanPath,
+  sandboxKeyFor,
+} = await import("../../src/gateway");
 
 function gateway(
   sub: string | undefined,
@@ -40,6 +59,7 @@ describe("SandboxGateway", () => {
     }));
     expect(response).toBe(reply);
     expect(seen[0].headers.get("X-Sandbox-Key")).toBe(sandboxKeyFor("User-123"));
+    expect(seen[0].headers.get("X-Sandbox-User-Sub")).toBe("User-123");
     expect(seen[0].headers.get("X-Sandbox-User-Email")).toBe("alice@example.com");
     expect(seen[0].headers.get("X-Sandbox-Surface")).toBeNull();
     expect(seen[0].headers.get("X-AF-User")).toBeNull();
@@ -152,5 +172,107 @@ describe("sandboxKeyFor (LOW-10)", () => {
     expect(sandboxKeyFor(`${prefix}-1`)).not.toBe(sandboxKeyFor(`${prefix}-2`));
     expect(sandboxKeyFor(`${prefix}-1`).length).toBeLessThanOrEqual(64);
     expect(() => sandboxKeyFor("")).toThrow();
+  });
+});
+
+describe("KanbanGateway", () => {
+  const MASTER_KEY = "0123456789abcdef0123456789abcdef";
+  const makeKanbanGateway = () => {
+    const Gateway = KanbanGateway as unknown as new (ctx: unknown, env: unknown) => {
+      fetch(request: Request): Promise<Response>;
+    };
+    return new Gateway({}, { Sandbox: {}, MASTER_KEY, SLEEP_AFTER: "1h" });
+  };
+
+  it("validates strictly /api/plugins/kanban/* paths and rejects traversal", () => {
+    expect(normalizeKanbanPath("/api/plugins/kanban/board")).toBe("/api/plugins/kanban/board");
+    expect(normalizeKanbanPath("/api/plugins/kanban/tasks/abc-123/comments")).toBe(
+      "/api/plugins/kanban/tasks/abc-123/comments",
+    );
+    expect(normalizeKanbanPath("/api/plugins/kanban/")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban")).toBeNull();
+    expect(normalizeKanbanPath("/api/env")).toBeNull();
+    expect(normalizeKanbanPath("/api/host-terminal")).toBeNull();
+    expect(normalizeKanbanPath("/api/config")).toBeNull();
+    expect(normalizeKanbanPath("/api/fs")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban/../env")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban/%2e%2e/env")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban/a%2fb")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban/a\\b")).toBeNull();
+    expect(normalizeKanbanPath("/api/plugins/kanban//board")).toBeNull();
+  });
+
+  it("mints a valid s2s HMAC token verifiable by CloudflareAccessProvider", async () => {
+    const tok = await mintWebappS2sToken(MASTER_KEY, "User-1", 60);
+    const [body, sig] = tok.split(".");
+    expect(body).toBeTruthy();
+    expect(sig).toBeTruthy();
+    const claims = JSON.parse(Buffer.from(body, "base64url").toString("utf8"));
+    expect(claims.k).toBe("s2s");
+    expect(claims.sub).toBe("User-1");
+    expect(claims.exp).toBeGreaterThan(Math.floor(Date.now() / 1000));
+    expect(typeof claims.n).toBe("string");
+  });
+
+  it("rejects forbidden paths, missing identity, and websocket upgrades", async () => {
+    kanbanCalls.length = 0;
+    const gw = makeKanbanGateway();
+
+    const noId = await gw.fetch(new Request("https://hermes-kanban.dev/api/plugins/kanban/board"));
+    expect(noId.status).toBe(500);
+
+    for (const p of ["/api/env", "/api/host-terminal", "/api/config", "/api/plugins/kanban/%2e%2e/env"]) {
+      const res = await gw.fetch(
+        new Request(`https://hermes-kanban.dev${p}`, { headers: { "X-AF-User-Sub": "User-1" } }),
+      );
+      expect(res.status).toBe(403);
+    }
+
+    const ws = await gw.fetch(
+      new Request("https://hermes-kanban.dev/api/plugins/kanban/events", {
+        headers: { "X-AF-User-Sub": "User-1", Upgrade: "websocket" },
+      }),
+    );
+    expect(ws.status).toBe(403);
+    expect(kanbanCalls).toHaveLength(0);
+  });
+
+  it("strips untrusted headers, injects s2s bearer auth, forwards body, and returns 503 asleep verbatim", async () => {
+    kanbanCalls.length = 0;
+    kanbanReply = () => Response.json({ error: "go wake the sandbox" }, { status: 503 });
+    const gw = makeKanbanGateway();
+
+    const res = await gw.fetch(
+      new Request("https://hermes-kanban.dev/api/plugins/kanban/tasks?board=main", {
+        method: "POST",
+        headers: {
+          "X-AF-User-Sub": "User-1",
+          "X-Sandbox-Key": "spoof",
+          "CF-Access-Jwt-Assertion": "bad",
+          Authorization: "Bearer spoof",
+          Cookie: "sid=spoof",
+          Origin: "https://evil.test",
+          "Sec-Fetch-Site": "cross-site",
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ title: "Test" }),
+      }),
+    );
+    expect(res.status).toBe(503);
+    expect(await res.json()).toEqual({ error: "go wake the sandbox" });
+    expect(kanbanCalls).toHaveLength(1);
+    const call = kanbanCalls[0];
+    expect(call.name).toBe("user-1");
+    expect(call.pathWithQuery).toBe("/api/plugins/kanban/tasks?board=main");
+    expect(call.init.method).toBe("POST");
+    expect(call.init.headers.authorization).toMatch(/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    expect(call.init.headers["x-af-user-sub"]).toBeUndefined();
+    expect(call.init.headers["x-sandbox-key"]).toBeUndefined();
+    expect(call.init.headers["cf-access-jwt-assertion"]).toBeUndefined();
+    expect(call.init.headers.cookie).toBeUndefined();
+    expect(call.init.headers.origin).toBeUndefined();
+    expect(call.init.headers["sec-fetch-site"]).toBeUndefined();
+    expect(call.init.headers["x-forwarded-proto"]).toBe("https");
+    expect(new TextDecoder().decode(call.init.body!)).toBe('{"title":"Test"}');
   });
 });
