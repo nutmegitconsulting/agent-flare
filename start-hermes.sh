@@ -38,6 +38,9 @@ if [ -f /home/hermes/.hermes/.env ]; then
     fi
 fi
 
+# Always run the default gateway in multiplex mode so profiles created from the UI are served immediately.
+export GATEWAY_MULTIPLEX_PROFILES=1
+
 # Hermes expects a supervisor: it exits to restart itself, and can crash. The webapp must come back
 # without the container having to restart, or every request fails until someone stops it.
 child=""

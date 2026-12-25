@@ -89,6 +89,12 @@ RUN --mount=type=secret,id=build_ca,uid=1000,required=false \
 # `hermes` CLI lives in ~/.local/bin; managed Node (if any) in /opt/hermes-install/node/bin.
 ENV PATH=/home/hermes/.local/bin:/opt/hermes-install/node/bin:/usr/local/bin:$PATH
 
+# Enable the built-in Kanban UI plugin by default so the left-nav Kanban chip appears on first load
+# (still respects explicit per-browser toggles saved in localStorage).
+RUN grep -q '^  defaultEnabled: false,$' /opt/hermes-install/hermes-agent/apps/desktop/src/plugins/kanban/plugin.tsx \
+    && sed -i 's/^  defaultEnabled: false,$/  defaultEnabled: true,/' /opt/hermes-install/hermes-agent/apps/desktop/src/plugins/kanban/plugin.tsx \
+    && grep -q '^  defaultEnabled: true,$' /opt/hermes-install/hermes-agent/apps/desktop/src/plugins/kanban/plugin.tsx
+
 # Build the webapp bundle into the image; users must not wait for it at boot.
 RUN --mount=type=secret,id=build_ca,uid=1000,required=false \
     . /usr/local/lib/af-build-ca-env \
