@@ -36,7 +36,34 @@ try {
   process.exit(2);
 }
 
-// 1. Check control routes directly
+// 1. Check Antigravity access & control routes directly
+const accessRes = await fetch(`https://${host}/__af/agy/access`, { headers: authHeaders });
+const accessText = await accessRes.text();
+if (!accessRes.ok) throw new Error(`GET /__af/agy/access -> HTTP ${accessRes.status}: ${accessText.slice(0, 300)}`);
+const accessJson = JSON.parse(accessText);
+console.log("agy access:", JSON.stringify(accessJson));
+
+if (!accessJson.allowed) {
+  if (process.env.SMOKE_EXPECT_DENIED === "1") {
+    const deniedWake = await fetch(`https://${host}/__af/agy/wake`, {
+      method: "POST",
+      headers: { ...authHeaders, Origin: `https://${host}` },
+    });
+    const deniedProxy = await fetch(`https://${host}/agy-hub/`, { headers: authHeaders });
+    if (deniedWake.status !== 403) {
+      throw new Error(`Expected POST /__af/agy/wake -> 403 when denied, got ${deniedWake.status}`);
+    }
+    if (deniedProxy.status !== 403) {
+      throw new Error(`Expected GET /agy-hub/ -> 403 when denied, got ${deniedProxy.status}`);
+    }
+    console.log("PASS: Antigravity access denied as expected (403 on wake and /agy-hub/)");
+    process.exit(0);
+  }
+  throw new Error(
+    `Google Antigravity access is not enabled for this smoke-test account. Enable it in https://${host}/__af/admin/antigravity (or pass SMOKE_EXPECT_DENIED=1 to verify default-deny).`,
+  );
+}
+
 const agyStatusRes = await fetch(`https://${host}/__af/agy/status`, { headers: authHeaders });
 const agyStatusText = await agyStatusRes.text();
 if (!agyStatusRes.ok) throw new Error(`GET /__af/agy/status -> HTTP ${agyStatusRes.status}: ${agyStatusText.slice(0, 300)}`);
