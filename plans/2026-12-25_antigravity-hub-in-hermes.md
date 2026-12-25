@@ -24,7 +24,7 @@
 
 ## Confirmed Decisions
 
-1. **Kanban wake behavior:** Return HTTP `503` with `{ error: "go wake the sandbox" }` if `AgentSandbox` is asleep/parked. Do not auto-wake `AgentSandbox`.
+1. **Kanban wake behavior:** Return HTTP `503` with `{ error: "go wake hermes" }` if `AgentSandbox` is asleep/parked. Do not auto-wake `AgentSandbox`.
 2. **Kanban write scope:** Full scope across all 39 documented `/api/plugins/kanban/*` HTTP routes in Hermes commit `a6a70598`. Gateway strictly blocks all non-Kanban paths (`/api/env`, `/api/host-terminal`, `/api/config`, `/api/fs`, etc.) and traversal attempts.
 3. **Kanban MCP & docs shape:** Thin 3-tool MCP (`kanban_read`, `kanban_write`, `kanban_file`) + MCP resource `kanban://api-reference` + global Antigravity Skill (`~/.gemini/config/skills/hermes-kanban/{SKILL.md,references/api.md}`).
 4. **Hermes auth for `KanbanGateway`:** Short-lived (60s) Worker-minted `"s2s"` HMAC bearer token signed with `deriveUserSecret(MASTER_KEY, "webapp-auth", sub)`, admitted by `CloudflareAccessProvider.issued_to_native_app` (never admitting browser `"at"` cookies).
