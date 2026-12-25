@@ -167,7 +167,7 @@ export class AiProxyGateway extends WorkerEntrypoint<Env> {
  * Service-binding entrypoint invoked by `dev-cf-dev-sandbox`'s `KanbanProxyGateway`.
  * Enforces a strict `/api/plugins/kanban/*` allowlist, strips container headers, mints a
  * short-lived `s2s` bearer token, and delegates to `AgentSandbox.kanbanFetch()` (which
- * returns 503 `{ error: "go wake the sandbox" }` without auto-waking an asleep container).
+ * returns 503 `{ error: "go wake hermes" }` without auto-waking an asleep container).
  */
 export class KanbanGateway extends WorkerEntrypoint<Env> {
   async fetch(request: Request): Promise<Response> {

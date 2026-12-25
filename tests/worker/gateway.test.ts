@@ -239,7 +239,7 @@ describe("KanbanGateway", () => {
 
   it("strips untrusted headers, injects s2s bearer auth, forwards body, and returns 503 asleep verbatim", async () => {
     kanbanCalls.length = 0;
-    kanbanReply = () => Response.json({ error: "go wake the sandbox" }, { status: 503 });
+    kanbanReply = () => Response.json({ error: "go wake hermes" }, { status: 503 });
     const gw = makeKanbanGateway();
 
     const res = await gw.fetch(
@@ -259,7 +259,7 @@ describe("KanbanGateway", () => {
       }),
     );
     expect(res.status).toBe(503);
-    expect(await res.json()).toEqual({ error: "go wake the sandbox" });
+    expect(await res.json()).toEqual({ error: "go wake hermes" });
     expect(kanbanCalls).toHaveLength(1);
     const call = kanbanCalls[0];
     expect(call.name).toBe("user-1");

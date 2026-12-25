@@ -487,14 +487,14 @@ export class AgentSandbox extends Sandbox<Env> {
     init: { method: string; headers: Record<string, string>; body?: ArrayBuffer | null },
   ): Promise<Response> {
     if (await this.ctx.storage.get<boolean>(PARKED_KEY)) {
-      return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+      return Response.json({ error: "go wake hermes" }, { status: 503 });
     }
     if (this.stopping || !(await this.isRunning())) {
-      return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+      return Response.json({ error: "go wake hermes" }, { status: 503 });
     }
     if (!this.ready) {
       if (!(await this.hasReadyFile())) {
-        return Response.json({ error: "go wake the sandbox" }, { status: 503 });
+        return Response.json({ error: "go wake hermes" }, { status: 503 });
       }
       this.ready = true;
     }
