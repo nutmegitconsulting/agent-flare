@@ -73,7 +73,7 @@
     // Who can use the admin screens, for example "you@example.com,teammate@example.com". Empty means nobody.
     "ADMIN_EMAILS": "",
     // Idle time before a container stops, for example "30m" or "1h".
-    "SLEEP_AFTER": "30m",
+    "SLEEP_AFTER": "1h",
     // Minutes between snapshots of a running container.
     "SNAPSHOT_INTERVAL_MINUTES": "10",
     // With no "Keep awake" and no tap, a container stops after this long even with a tab open.

@@ -18,7 +18,8 @@ import {
   bootKeyStatuses, clearEnvValue, clearProviderKey, envStatuses, keyStatuses, setEnvValue, setProviderKey,
   validateEnvName, type EnvScope, type KeyScope, type KeyStatus,
 } from "./credentials";
-import { configFingerprint, overrideKey, resolveEffective, type Effective, type UserOverride } from "./effective";
+import { loadAntigravityAccess, saveAntigravityAccess, type AntigravityAccessConfig } from "./antigravity-access";
+import { configFingerprint, loadOverride, overrideKey, resolveEffective, type Effective, type UserOverride } from "./effective";
 import type { Env } from "./env";
 import { escapeHtml as e } from "./pages";
 import { backupKey, getIndex, type BackupEntry } from "./persistence";
@@ -27,7 +28,7 @@ import { parseLeaseHours } from "./lease";
 import { validateProviders, type GatewayProviderEntry } from "./providers";
 import type { AgentSandbox } from "./sandbox";
 import { checkConfigText, loadBaseConfig, loadRoleConfig, loadUserConfig, saveBaseConfig, saveRoleConfig } from "./userconfig";
-import { loadAssignments, templateSecrets, type Assignments, type TemplateDefinition } from "./templates";
+import { loadAssignments, pickTemplate, templateSecrets, type Assignments, type TemplateDefinition } from "./templates";
 import { syncTeamsToAiProxy } from "./ai-sync";
 
 type Vars = { identity: AccessIdentity; jwt: string };
@@ -98,14 +99,16 @@ export function page(title: string, body: string, status = 200): Response {
   label { display:block; margin:.6rem 0 .15rem; }
   input,select,textarea { font:inherit; max-width:100%; box-sizing:border-box; background:var(--surface); color:var(--fg); border:1px solid var(--field-line); border-radius:4px; padding:.35rem .5rem; }
   input[type=text],input[type=password],textarea { width:32rem; } .muted { color:var(--muted); } .warn { color:var(--warn); }
+  input[type=checkbox] { width:1.1rem; height:1.1rem; margin:0; vertical-align:middle; accent-color:var(--accent); cursor:pointer; }
+  label.check { display:inline-flex; align-items:center; gap:.5rem; margin:.35rem 0; cursor:pointer; }
   code { overflow-wrap:anywhere; } form.inline { display:inline; }
   button { font:inherit; margin-top:.6rem; padding:.4rem .9rem; background:var(--accent); color:var(--on-accent); border:0; border-radius:4px; cursor:pointer; } button:hover { background:var(--accent-hover); }
   .themes { margin-left:auto; display:flex; flex-wrap:wrap; align-items:center; gap:.4rem; } .themes button { margin:0; background:transparent; color:var(--link); border:1px solid var(--field-line); }
   .themes button:hover { background:var(--surface); } .themes button.current { color:var(--fg); font-weight:600; border-color:var(--fg); }
   :focus-visible { outline:2px solid var(--link); outline-offset:2px; }
-  @media (pointer:coarse), (max-width:40rem) { input,select,button,nav a { min-height:44px; } }
+  @media (pointer:coarse), (max-width:40rem) { input:not([type=checkbox]),select,button,nav a { min-height:44px; } input[type=checkbox] { width:22px; height:22px; } }
 </style></head><body>
-<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/audit">Audit</a><a href="/__af/admin/ai">AI Proxy</a>${themeForm(context.name, context.path)}</nav>
+<nav><a href="/__af/admin">Users</a><a href="/__af/admin/roles">Roles</a><a href="/__af/admin/antigravity">Antigravity</a><a href="/__af/admin/audit">Audit</a><a href="/__af/admin/ai">AI Proxy</a>${themeForm(context.name, context.path)}</nav>
 <h1>${e(title)}</h1>${body}</body></html>`, {
     status,
     headers: {
@@ -173,6 +176,37 @@ async function listRoles(bucket: R2Bucket): Promise<string[]> {
 async function readDefinition(bucket: R2Bucket, role: string): Promise<TemplateDefinition | null> {
   const object = await bucket.get(`templates/${role}/template.json`);
   return object ? ((await object.json()) as TemplateDefinition) : null;
+}
+
+function antigravityLabel(access: AntigravityAccessConfig, email: string | null, role: string | null): string {
+  const direct = Boolean(email && access.users.includes(email.toLowerCase()));
+  const viaRole = Boolean(role && access.roles.includes(role));
+  if (direct && viaRole) return "Allowed (user + team)";
+  if (direct) return "Allowed (user)";
+  if (viaRole) return `Allowed (via team ${role})`;
+  return "Disabled";
+}
+
+function antigravityShortLabel(access: AntigravityAccessConfig, email: string | null, role: string | null): string {
+  const direct = Boolean(email && access.users.includes(email.toLowerCase()));
+  const viaRole = Boolean(role && access.roles.includes(role));
+  if (direct) return "Enabled (user)";
+  if (viaRole) return "Enabled (role)";
+  return "Disabled";
+}
+
+async function listOverrideEmails(bucket: R2Bucket): Promise<string[]> {
+  try {
+    const listing = await bucket.list({ prefix: "config/overrides/" });
+    const out: string[] = [];
+    for (const obj of listing.objects ?? []) {
+      const m = obj.key.match(/^config\/overrides\/(.+)\.json$/);
+      if (m && EMAIL_RE.test(m[1].toLowerCase())) out.push(m[1].toLowerCase());
+    }
+    return out;
+  } catch {
+    return [];
+  }
 }
 
 interface UserView {
@@ -273,14 +307,18 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
   admin.get("/", async (c) => {
     const listing = await c.env.BACKUP_BUCKET.list({ prefix: "users/", delimiter: "/" });
     const subs = [...new Set([...listing.delimitedPrefixes.map((p) => p.split("/")[1]), ...(await activeUsers(c.env.BACKUP_BUCKET))])];
-    const users = await Promise.all(subs.map((sub) => readUser(c, sandboxFor, sub)));
+    const [users, agyAccess] = await Promise.all([
+      Promise.all(subs.map((sub) => readUser(c, sandboxFor, sub))),
+      loadAntigravityAccess(c.env.BACKUP_BUCKET),
+    ]);
     const rows = users.map((u) => `<tr>
       <td><a href="/__af/admin/u/${encodeURIComponent(u.sub)}">${e(u.email ?? u.sub)}</a></td>
       <td>${statusText(u)}</td><td>${u.backups}</td><td>${e(u.effective?.role ?? "none")}</td>
+      <td>${e(antigravityShortLabel(agyAccess, u.email, u.effective?.role ?? null))}</td>
       <td>${e((u.details.config as { inference?: { selected?: string | null } } | null)?.inference?.selected ?? "none")}</td>
       <td>${u.pending ? PENDING : "Up to date"}</td></tr>`).join("");
-    return page("Users", `<div class="scroll"><table><tr><th>User</th><th>Status</th><th>Backups</th><th>Role</th><th>Provider</th><th>Config</th></tr>
-      ${rows || `<tr><td colspan="6" class="muted">Nobody has logged in yet.</td></tr>`}</table></div>
+    return page("Users", `<div class="scroll"><table><tr><th>User</th><th>Status</th><th>Backups</th><th>Role</th><th>Antigravity</th><th>Provider</th><th>Config</th></tr>
+      ${rows || `<tr><td colspan="7" class="muted">Nobody has logged in yet.</td></tr>`}</table></div>
       <h2>Containers awake at once</h2>
       <p>${await awakeCount(c.env.BACKUP_BUCKET)} awake now. Containers already running are never stopped by this. Someone over the limit sees an "at capacity" page.</p>
       <form method="post" action="/__af/admin/settings"><label for="max-awake">Limit, 0 for no limit</label>
@@ -297,6 +335,9 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const roles = await listRoles(c.env.BACKUP_BUCKET);
     const override: UserOverride = eff.override ?? {};
     const assignments = await loadAssignments(c.env.BACKUP_BUCKET);
+    const agyAccess = await loadAntigravityAccess(c.env.BACKUP_BUCKET);
+    const agyDirect = agyAccess.users.includes(user.email.toLowerCase());
+    const agyEffective = antigravityLabel(agyAccess, user.email, eff.role);
     const assigned = Object.entries(assignments?.users ?? {}).find(([k]) => k.toLowerCase() === user.email!.toLowerCase())?.[1];
     const providers = eff.providers.map((p) => `<h3><code>${e(p.name)}</code></h3>
       <p>Gateway: <code>${e(p.gateway_id ?? "none")}</code>. Key: ${keyText(user.keys[p.name])}</p>
@@ -340,6 +381,12 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       <form method="post" action="${base}/role"><label for="role">Assigned role</label>
         <select id="role" name="role">${roleOptions(roles, assigned, "No direct assignment")}</select>
         <button>Save role</button></form>
+
+      <h2>Google Antigravity</h2>
+      <p>Effective access: <strong>${e(agyEffective)}</strong>. Manage all teams and users in <a href="/__af/admin/antigravity">Antigravity access</a>.</p>
+      <form method="post" action="${base}/antigravity">
+        <label class="check"><input type="checkbox" name="enabled" value="1"${agyDirect ? " checked" : ""}> Enable Google Antigravity for this user</label>
+        <br><button>Save</button></form>
 
       <h2>Overrides for this user</h2>
       <p class="muted">These replace what the role says for this user. Leave blank to use the role.</p>
@@ -425,6 +472,21 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const role = String((await c.req.parseBody()).role ?? "");
     const error = await assign(c, email, role);
     return error ? problem(error, back) : seeOther(back);
+  });
+
+  admin.post("/u/:sub/antigravity", async (c) => {
+    const sub = c.req.param("sub");
+    const back = `/__af/admin/u/${encodeURIComponent(sub)}`;
+    const { identity: email } = await sandboxFor(c.env, sub).describe();
+    if (!email) return problem("No one with this ID has logged in.", "/__af/admin");
+    const enabled = String((await c.req.parseBody()).enabled ?? "") === "1";
+    const lower = email.toLowerCase();
+    const current = await loadAntigravityAccess(c.env.BACKUP_BUCKET);
+    const nextUsers = current.users.filter((u) => u !== lower);
+    if (enabled) nextUsers.push(lower);
+    await saveAntigravityAccess(c.env.BACKUP_BUCKET, { roles: current.roles, users: nextUsers });
+    await audit(c, "antigravity.access.user", lower, { enabled });
+    return seeOther(back);
   });
 
   admin.post("/u/:sub/override", async (c) => {
@@ -540,7 +602,10 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
   });
 
   admin.get("/roles", async (c) => {
-    const roles = await listRoles(c.env.BACKUP_BUCKET);
+    const [roles, agyAccess] = await Promise.all([
+      listRoles(c.env.BACKUP_BUCKET),
+      loadAntigravityAccess(c.env.BACKUP_BUCKET),
+    ]);
     const assignments = (await loadAssignments(c.env.BACKUP_BUCKET)) ?? {};
     const syncedBanner =
       c.req.query("synced") === "1"
@@ -554,11 +619,12 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       const providers = Array.isArray(definition?.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
       const defaultModel = providers[0]?.model ?? Object.keys(providers[0]?.models ?? {})[0] ?? "none";
       const people = Object.entries(assignments.users ?? {}).filter(([, t]) => t === r).map(([u]) => u);
-      return `<tr><td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td><td><code>${e(defaultModel)}</code></td><td>${e(people.join(", ") || "none")}</td></tr>`;
+      const agy = agyAccess.roles.includes(r) ? "Enabled" : "Disabled";
+      return `<tr><td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td><td><code>${e(defaultModel)}</code></td><td>${agy}</td><td>${e(people.join(", ") || "none")}</td></tr>`;
     }));
     return page("Roles", `${syncedBanner}<p class="muted">A role manages provider keys, a first-boot default model, and an optional seed config.yaml (models shown in the picker come from config.yaml). Roles make setup easy; they don't limit access. The provider key is readable by each user's agent, so anyone can reach what that key allows.</p>
       ${syncButton}
-      <div class="scroll"><table><tr><th>Role</th><th>Default model</th><th>Assigned people</th></tr>${rows.join("") || `<tr><td colspan="3" class="muted">No roles yet.</td></tr>`}</table></div>
+      <div class="scroll"><table><tr><th>Role</th><th>Default model</th><th>Antigravity</th><th>Assigned people</th></tr>${rows.join("") || `<tr><td colspan="4" class="muted">No roles yet.</td></tr>`}</table></div>
       <p>Everyone else gets: <code>${e(assignments.default ?? "nothing")}</code>.</p>
       <p><a href="/__af/admin/base-config">Edit the base config.yaml</a>: what a new account starts with when its role has no config.yaml, or it has no role.</p>
       <h2>Create a role</h2>
@@ -651,6 +717,8 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const providers = Array.isArray(definition?.providers) ? (definition.providers as GatewayProviderEntry[]) : [];
     const provider = providers[0];
     const statuses = provider ? await keyStatuses(c.env, "", role, [provider]) : {};
+    const agyAccess = await loadAntigravityAccess(c.env.BACKUP_BUCKET);
+    const agyChecked = agyAccess.roles.includes(role);
     const base = `/__af/admin/roles/${encodeURIComponent(role)}`;
     return page(`Role: ${role}`, `
       ${definition ? "" : `<p class="muted">New role. It's created when you save.</p>`}
@@ -675,6 +743,11 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
       <h2>config.yaml</h2>
       <p class="warn">Only the keys and the selected model come from this form. Models, endpoints, gateway names and headers are not written into config.yaml: the role's config.yaml sets those.</p>
       <p><a href="${base}/config">Edit the role's config.yaml</a></p>
+      ${definition ? `<h2>Google Antigravity</h2>
+      <p>Grant Google Antigravity access to everyone in this role. Manage all teams and users in <a href="/__af/admin/antigravity">Antigravity access</a>.</p>
+      <form method="post" action="${base}/antigravity">
+        <label class="check"><input type="checkbox" name="enabled" value="1"${agyChecked ? " checked" : ""}> Enable Google Antigravity for this role</label>
+        <br><button>Save</button></form>` : ""}
       <h2>When changes take effect</h2>
       <p>Keys and environment variables apply at each assigned user's next boot. The config.yaml applies only to accounts that don't have one yet.</p>`);
   });
@@ -717,6 +790,128 @@ export function adminScreens(admin: App, sandboxFor: SandboxFor, activeUsers: (b
     const back = `/__af/admin/roles/${encodeURIComponent(role)}`;
     if (!ROLE_RE.test(role) || !(await readDefinition(c.env.BACKUP_BUCKET, role))) return problem("That role doesn't exist.", "/__af/admin/roles");
     return saveKey(c, { kind: "role", role }, role, back);
+  });
+
+  admin.post("/roles/:name/antigravity", async (c) => {
+    const role = c.req.param("name");
+    const back = `/__af/admin/roles/${encodeURIComponent(role)}`;
+    if (!ROLE_RE.test(role) || !(await readDefinition(c.env.BACKUP_BUCKET, role))) return problem("That role doesn't exist.", "/__af/admin/roles");
+    const enabled = String((await c.req.parseBody()).enabled ?? "") === "1";
+    const current = await loadAntigravityAccess(c.env.BACKUP_BUCKET);
+    const nextRoles = current.roles.filter((r) => r !== role);
+    if (enabled) nextRoles.push(role);
+    await saveAntigravityAccess(c.env.BACKUP_BUCKET, { roles: nextRoles, users: current.users });
+    await audit(c, "antigravity.access.role", role, { enabled });
+    return seeOther(back);
+  });
+
+  admin.get("/antigravity", async (c) => {
+    const bucket = c.env.BACKUP_BUCKET;
+    const [roles, assignments, access, userListing, activeSubs, overrideEmails] = await Promise.all([
+      listRoles(bucket),
+      loadAssignments(bucket),
+      loadAntigravityAccess(bucket),
+      bucket.list({ prefix: "users/", delimiter: "/" }),
+      activeUsers(bucket),
+      listOverrideEmails(bucket),
+    ]);
+    const subs = [...new Set([...(userListing.delimitedPrefixes ?? []).map((p) => p.split("/")[1]), ...activeSubs])];
+    const loggedInUsers = await Promise.all(subs.map((sub) => readUser(c, sandboxFor, sub)));
+
+    const userMap = new Map<string, { email: string; sub: string | null; role: string | null }>();
+    for (const u of loggedInUsers) {
+      if (!u.email) continue;
+      const lower = u.email.toLowerCase();
+      userMap.set(lower, { email: lower, sub: u.sub, role: u.effective?.role ?? null });
+    }
+    const extraEmails = new Set<string>([
+      ...Object.keys(assignments?.users ?? {}).map((email) => email.toLowerCase()),
+      ...overrideEmails,
+      ...access.users.map((email) => email.toLowerCase()),
+    ]);
+    await Promise.all([...extraEmails].map(async (email) => {
+      if (userMap.has(email) || !EMAIL_RE.test(email)) return;
+      const override = await loadOverride(bucket, email).catch(() => null);
+      const role = override?.role ?? pickTemplate(assignments, email, []);
+      userMap.set(email, { email, sub: null, role });
+    }));
+
+    const users = [...userMap.values()].sort((a, b) => a.email.localeCompare(b.email));
+    const savedBanner =
+      c.req.query("saved") === "1"
+        ? `<p style="color:#4ade80">Saved Google Antigravity access.</p>`
+        : "";
+
+    const roleRows = roles.map((r) => {
+      const checked = access.roles.includes(r);
+      const people = users.filter((u) => u.role === r).map((u) => u.email);
+      return `<tr>
+        <td><input type="checkbox" name="roles" value="${e(r)}" aria-label="Enable Antigravity for team ${e(r)}"${checked ? " checked" : ""}></td>
+        <td><a href="/__af/admin/roles/${encodeURIComponent(r)}">${e(r)}</a></td>
+        <td>${e(people.join(", ") || "none")}</td></tr>`;
+    }).join("");
+
+    const userRows = users.map((u) => {
+      const directChecked = access.users.includes(u.email);
+      const effective = antigravityLabel(access, u.email, u.role);
+      const userCell = u.sub
+        ? `<a href="/__af/admin/u/${encodeURIComponent(u.sub)}">${e(u.email)}</a>`
+        : `${e(u.email)} <span class="muted">(not logged in yet)</span>`;
+      return `<tr>
+        <td><input type="checkbox" name="users" value="${e(u.email)}" aria-label="Enable Antigravity for ${e(u.email)}"${directChecked ? " checked" : ""}></td>
+        <td>${userCell}</td>
+        <td>${e(u.role ?? "none")}</td>
+        <td>${e(effective)}</td></tr>`;
+    }).join("");
+
+    return page("Google Antigravity access", `${savedBanner}
+      <p class="muted">Default-deny. A user gets Google Antigravity (both <code>agy --hub</code> inside Hermes and the <code>google.google-antigravity</code> extension in code-server) when either their own checkbox or their team (role) checkbox is checked. Changes take effect immediately.</p>
+      <form method="post" action="/__af/admin/antigravity">
+        <h2>Teams (Roles)</h2>
+        <div class="scroll"><table><tr><th>Enabled</th><th>Team (Role)</th><th>Assigned users</th></tr>
+          ${roleRows || `<tr><td colspan="3" class="muted">No roles yet.</td></tr>`}</table></div>
+        <h2>Users</h2>
+        <div class="scroll"><table><tr><th>Enabled</th><th>User</th><th>Team (Role)</th><th>Effective access</th></tr>
+          ${userRows || `<tr><td colspan="4" class="muted">No users yet.</td></tr>`}</table></div>
+        <button>Save access</button>
+      </form>
+      <h2>Pre-enable a user by email</h2>
+      <form method="post" action="/__af/admin/antigravity/add-user">
+        <label for="agy-add-email">Email</label>
+        <input id="agy-add-email" type="text" name="email" placeholder="user@example.com">
+        <br><button>Add and enable user</button>
+      </form>`);
+  });
+
+  admin.post("/antigravity", async (c) => {
+    const back = "/__af/admin/antigravity";
+    const form = await c.req.formData();
+    const rawRoles = form.getAll("roles").map((v) => String(v).trim()).filter(Boolean);
+    const rawUsers = form.getAll("users").map((v) => String(v).trim().toLowerCase()).filter(Boolean);
+    const knownRoles = new Set(await listRoles(c.env.BACKUP_BUCKET));
+    for (const r of rawRoles) {
+      if (!ROLE_RE.test(r) || !knownRoles.has(r)) {
+        return problem(`That role doesn't exist: ${r}`, back);
+      }
+    }
+    for (const u of rawUsers) {
+      if (!EMAIL_RE.test(u)) {
+        return problem(`That isn't an email address: ${u}`, back);
+      }
+    }
+    const saved = await saveAntigravityAccess(c.env.BACKUP_BUCKET, { roles: rawRoles, users: rawUsers });
+    await audit(c, "antigravity.access.save", "antigravity", { roles: saved.roles, users: saved.users });
+    return seeOther("/__af/admin/antigravity?saved=1");
+  });
+
+  admin.post("/antigravity/add-user", async (c) => {
+    const back = "/__af/admin/antigravity";
+    const email = String((await c.req.parseBody()).email ?? "").trim().toLowerCase();
+    if (!EMAIL_RE.test(email)) return problem("That isn't an email address.", back);
+    const current = await loadAntigravityAccess(c.env.BACKUP_BUCKET);
+    await saveAntigravityAccess(c.env.BACKUP_BUCKET, { roles: current.roles, users: [...current.users, email] });
+    await audit(c, "antigravity.access.add_user", email);
+    return seeOther("/__af/admin/antigravity?saved=1");
   });
 
   admin.get("/audit", async (c) => {

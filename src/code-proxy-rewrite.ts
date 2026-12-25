@@ -37,6 +37,7 @@ export function parseCodeProxyPath(pathname: string): ParsedCodeProxyPath | null
 
 /**
  * Appends `origin` to every `frame-ancestors` directive in a CSP header if not already present.
+ * Replaces `'none'` when present so the resulting CSP3 directive remains valid.
  * Preserves comma-separated multi-policy CSP headers.
  */
 export function appendFrameAncestors(cspHeader: string | null, origin: string): string | null {
@@ -51,12 +52,17 @@ export function appendFrameAncestors(cspHeader: string | null, origin: string): 
       const trimmed = raw.trim();
       if (!/^frame-ancestors(?:\s|$)/i.test(trimmed)) return raw;
       const tokens = trimmed.split(/\s+/);
-      if (tokens.slice(1).some((t) => t.toLowerCase() === target.toLowerCase())) {
+      const existing = tokens.slice(1);
+      const filtered = existing.filter((t) => t.toLowerCase() !== "'none'");
+      const hadNone = filtered.length !== existing.length;
+      const hasTarget = filtered.some((t) => t.toLowerCase() === target.toLowerCase());
+      if (!hadNone && hasTarget) {
         return raw;
       }
       changed = true;
       const leading = raw.match(/^\s*/)?.[0] ?? "";
-      return `${leading}${trimmed} ${target}`;
+      const nextTokens = hasTarget ? filtered : [...filtered, target];
+      return `${leading}${tokens[0]} ${nextTokens.join(" ")}`;
     });
     return nextDirectives.join(";");
   });
@@ -118,20 +124,34 @@ function extractCspNonce(cspHeader?: string | null): string | null {
   return match ? match[1] : null;
 }
 
+export interface ProxyRewriteOptions {
+  /** Strip the proxy prefix with `history.replaceState` inside iframes (default true for code-server). */
+  replaceHistoryInIframe?: boolean;
+}
+
 /**
- * Builds the inline browser shim injected into `/proxy/<port>/` HTML documents so
- * client-side requests targeting `/` or `window.location.origin` stay inside `/proxy/<port>`.
+ * Builds the inline browser shim injected into proxied HTML documents so
+ * client-side requests targeting `/` or `window.location.origin` stay inside `prefix`.
  */
-export function buildCodeProxyShimScript(prefix: string): string {
+export function buildCodeProxyShimScript(prefix: string, options?: ProxyRewriteOptions): string {
   const prefixJson = JSON.stringify(prefix);
-  return `(()=>{if(window.__afProxyShim)return;const P=${prefixJson};window.__afProxyShim=P;const skip=(p)=>p===P||p.startsWith(P+"/")||p.startsWith("/proxy/")||p.startsWith("/absproxy/")||p.startsWith("/__af/")||p.startsWith("/cdn-cgi/");const rw=(raw)=>{if(raw==null)return raw;if(typeof URL==="function"&&raw instanceof URL)return rw(raw.href);const s=String(raw);if(!s||s[0]==="#"||/^(?:data|blob|mailto|javascript):/i.test(s))return raw;if(s[0]==="/"&&s[1]!=="/")return skip(s)?s:P+s;if(/^(?:https?|wss?):/i.test(s)){try{const u=new URL(s);if(u.host===window.location.host&&u.pathname[0]==="/"&&!skip(u.pathname)){u.pathname=P+u.pathname;return u.toString();}}catch{}return raw;}if(!s.startsWith("//")&&!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)){try{const u=new URL(s,window.location.href);if(u.host===window.location.host&&u.pathname[0]==="/"&&!skip(u.pathname)){return P+u.pathname+u.search+u.hash;}}catch{}}return raw;};const OrigReq=window.Request;if(typeof OrigReq==="function"){const PatchedReq=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return new OrigReq(rw(input),init);}return new OrigReq(input,init);};PatchedReq.prototype=OrigReq.prototype;Object.setPrototypeOf(PatchedReq,OrigReq);window.Request=PatchedReq;}const origFetch=window.fetch;if(typeof origFetch==="function"){window.fetch=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){const nu=rw(input.url);if(nu!==input.url&&typeof OrigReq==="function"){return origFetch.call(this,new OrigReq(nu,input),init);}}return origFetch.call(this,input,init);};}if(window.XMLHttpRequest&&window.XMLHttpRequest.prototype){const origOpen=window.XMLHttpRequest.prototype.open;window.XMLHttpRequest.prototype.open=function(method,url,...rest){return origOpen.call(this,method,rw(url),...rest);};}const OrigWS=window.WebSocket;if(typeof OrigWS==="function"){const PatchedWS=function(url,protocols){return protocols===undefined?new OrigWS(rw(url)):new OrigWS(rw(url),protocols);};PatchedWS.prototype=OrigWS.prototype;for(const k of ["CONNECTING","OPEN","CLOSING","CLOSED"]){if(k in OrigWS)PatchedWS[k]=OrigWS[k];}window.WebSocket=PatchedWS;}const OrigES=window.EventSource;if(typeof OrigES==="function"){const PatchedES=function(url,init){return init===undefined?new OrigES(rw(url)):new OrigES(rw(url),init);};PatchedES.prototype=OrigES.prototype;window.EventSource=PatchedES;}for(const name of ["Worker","SharedWorker"]){const OrigW=window[name];if(typeof OrigW==="function"){const PatchedW=function(url,opts){return opts===undefined?new OrigW(rw(url)):new OrigW(rw(url),opts);};PatchedW.prototype=OrigW.prototype;window[name]=PatchedW;}}const OrigAudio=window.Audio;if(typeof OrigAudio==="function"){const PatchedAudio=function(src){return src===undefined?new OrigAudio():new OrigAudio(rw(src));};PatchedAudio.prototype=OrigAudio.prototype;window.Audio=PatchedAudio;}if(window.navigator&&typeof window.navigator.sendBeacon==="function"){const origBeacon=window.navigator.sendBeacon.bind(window.navigator);window.navigator.sendBeacon=(url,data)=>origBeacon(rw(url),data);}const TAGS=new Set(["SCRIPT","LINK","IMG","AUDIO","VIDEO","SOURCE","IFRAME","FORM"]);if(window.Element&&window.Element.prototype){const origSetAttr=window.Element.prototype.setAttribute;window.Element.prototype.setAttribute=function(name,value){const ln=String(name).toLowerCase();if((ln==="src"||ln==="href"||ln==="action")&&TAGS.has(this.tagName)){return origSetAttr.call(this,name,rw(value));}return origSetAttr.call(this,name,value);};}const patchProp=(ctor,prop)=>{if(!ctor||!ctor.prototype)return;const desc=Object.getOwnPropertyDescriptor(ctor.prototype,prop);if(desc&&typeof desc.set==="function"){Object.defineProperty(ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set(v){return desc.set.call(this,rw(v));}});}};patchProp(window.HTMLScriptElement,"src");patchProp(window.HTMLLinkElement,"href");patchProp(window.HTMLImageElement,"src");patchProp(window.HTMLMediaElement,"src");try{if(window.self!==window.top&&window.history&&typeof window.history.replaceState==="function"){const lp=window.location.pathname||"";if(lp===P||lp.startsWith(P+"/")){let st=lp.slice(P.length)||"/";if(st[0]!=="/")st="/"+st;window.history.replaceState(window.history.state,"",st+(window.location.search||"")+(window.location.hash||""));}}}catch{}})();`;
+  const replaceHistory = options?.replaceHistoryInIframe !== false;
+  const historyBlock = replaceHistory
+    ? `try{if(window.self!==window.top&&window.history&&typeof window.history.replaceState==="function"){const lp=window.location.pathname||"";if(lp===P||lp.startsWith(P+"/")){let st=lp.slice(P.length)||"/";if(st[0]!=="/")st="/"+st;window.history.replaceState(window.history.state,"",st+(window.location.search||"")+(window.location.hash||""));}}}catch{}`
+    : "";
+  return `(()=>{if(window.__afProxyShim)return;const P=${prefixJson};window.__afProxyShim=P;const skip=(p)=>p===P||p.startsWith(P+"/")||p.startsWith("/proxy/")||p.startsWith("/absproxy/")||p.startsWith("/__af/")||p.startsWith("/cdn-cgi/");const rw=(raw)=>{if(raw==null)return raw;if(typeof URL==="function"&&raw instanceof URL)return rw(raw.href);const s=String(raw);if(!s||s[0]==="#"||/^(?:data|blob|mailto|javascript):/i.test(s))return raw;if(s[0]==="/"&&s[1]!=="/")return skip(s)?s:P+s;if(/^(?:https?|wss?):/i.test(s)){try{const u=new URL(s);if(u.host===window.location.host&&u.pathname[0]==="/"&&!skip(u.pathname)){u.pathname=P+u.pathname;return u.toString();}}catch{}return raw;}if(!s.startsWith("//")&&!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(s)){try{const u=new URL(s,window.location.href);if(u.host===window.location.host&&u.pathname[0]==="/"&&!skip(u.pathname)){return P+u.pathname+u.search+u.hash;}}catch{}}return raw;};const OrigReq=window.Request;if(typeof OrigReq==="function"){const PatchedReq=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return new OrigReq(rw(input),init);}return new OrigReq(input,init);};PatchedReq.prototype=OrigReq.prototype;Object.setPrototypeOf(PatchedReq,OrigReq);window.Request=PatchedReq;}const origFetch=window.fetch;if(typeof origFetch==="function"){window.fetch=function(input,init){if(typeof input==="string"||(typeof URL==="function"&&input instanceof URL)){return origFetch.call(this,rw(input),init);}if(input&&typeof input==="object"&&typeof input.url==="string"){const nu=rw(input.url);if(nu!==input.url&&typeof OrigReq==="function"){return origFetch.call(this,new OrigReq(nu,input),init);}}return origFetch.call(this,input,init);};}if(window.XMLHttpRequest&&window.XMLHttpRequest.prototype){const origOpen=window.XMLHttpRequest.prototype.open;window.XMLHttpRequest.prototype.open=function(method,url,...rest){return origOpen.call(this,method,rw(url),...rest);};}const OrigWS=window.WebSocket;if(typeof OrigWS==="function"){const PatchedWS=function(url,protocols){return protocols===undefined?new OrigWS(rw(url)):new OrigWS(rw(url),protocols);};PatchedWS.prototype=OrigWS.prototype;for(const k of ["CONNECTING","OPEN","CLOSING","CLOSED"]){if(k in OrigWS)PatchedWS[k]=OrigWS[k];}window.WebSocket=PatchedWS;}const OrigES=window.EventSource;if(typeof OrigES==="function"){const PatchedES=function(url,init){return init===undefined?new OrigES(rw(url)):new OrigES(rw(url),init);};PatchedES.prototype=OrigES.prototype;window.EventSource=PatchedES;}for(const name of ["Worker","SharedWorker"]){const OrigW=window[name];if(typeof OrigW==="function"){const PatchedW=function(url,opts){return opts===undefined?new OrigW(rw(url)):new OrigW(rw(url),opts);};PatchedW.prototype=OrigW.prototype;window[name]=PatchedW;}}const OrigAudio=window.Audio;if(typeof OrigAudio==="function"){const PatchedAudio=function(src){return src===undefined?new OrigAudio():new OrigAudio(rw(src));};PatchedAudio.prototype=OrigAudio.prototype;window.Audio=PatchedAudio;}if(window.navigator&&typeof window.navigator.sendBeacon==="function"){const origBeacon=window.navigator.sendBeacon.bind(window.navigator);window.navigator.sendBeacon=(url,data)=>origBeacon(rw(url),data);}const TAGS=new Set(["SCRIPT","LINK","IMG","AUDIO","VIDEO","SOURCE","IFRAME","FORM"]);if(window.Element&&window.Element.prototype){const origSetAttr=window.Element.prototype.setAttribute;window.Element.prototype.setAttribute=function(name,value){const ln=String(name).toLowerCase();if((ln==="src"||ln==="href"||ln==="action")&&TAGS.has(this.tagName)){return origSetAttr.call(this,name,rw(value));}return origSetAttr.call(this,name,value);};}const patchProp=(ctor,prop)=>{if(!ctor||!ctor.prototype)return;const desc=Object.getOwnPropertyDescriptor(ctor.prototype,prop);if(desc&&typeof desc.set==="function"){Object.defineProperty(ctor.prototype,prop,{configurable:true,enumerable:desc.enumerable,get:desc.get,set(v){return desc.set.call(this,rw(v));}});}};patchProp(window.HTMLScriptElement,"src");patchProp(window.HTMLLinkElement,"href");patchProp(window.HTMLImageElement,"src");patchProp(window.HTMLMediaElement,"src");${historyBlock}})();`;
 }
 
 /**
  * Rewrites root-relative HTML asset attributes and injects the runtime proxy shim
  * immediately inside `<head>` (preserving CSP script nonce when present).
  */
-export function rewriteProxyHtml(html: string, prefix: string, cspHeader?: string | null): string {
+export function rewriteProxyHtml(
+  html: string,
+  prefix: string,
+  cspHeader?: string | null,
+  options?: ProxyRewriteOptions,
+): string {
   let nonce = extractCspNonce(cspHeader);
   if (!nonce) {
     const headMatch = html.match(/<head(?:\s[^>]*)?>([\s\S]*?)<\/head>/i);
@@ -147,7 +167,7 @@ export function rewriteProxyHtml(html: string, prefix: string, cspHeader?: strin
     },
   );
   const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : "";
-  const tag = `<script${nonceAttr}>${buildCodeProxyShimScript(prefix)}</script>`;
+  const tag = `<script${nonceAttr}>${buildCodeProxyShimScript(prefix, options)}</script>`;
   if (/<head(?:\s[^>]*)?>/i.test(rewrittenHtml)) {
     return rewrittenHtml.replace(/<head(?:\s[^>]*)?>/i, (m) => `${m}${tag}`);
   }

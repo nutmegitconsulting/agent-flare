@@ -51,7 +51,7 @@ if (statusBefore.parked || !statusBefore.code_running) {
   console.log("waking sandbox via POST /__af/code/wake...");
   const wakeRes = await fetch(`https://${host}/__af/code/wake`, {
     method: "POST",
-    headers: authHeaders,
+    headers: { ...authHeaders, Origin: `https://${host}` },
     signal: AbortSignal.timeout(180_000),
   });
   const wakeText = await wakeRes.text();
@@ -250,15 +250,20 @@ try {
   await syncToast.waitFor({ state: "visible", timeout: 15_000 });
   console.log("sync toast:", (await syncToast.textContent())?.trim());
 
-  // 8. Verify Google Antigravity extension icon, subdomain iframe load, and no 404/CSP failures.
+  // 8. Verify Google Antigravity extension icon, same-origin path-proxy iframe load, and no 404/CSP failures.
   const antigravityIcon = page.locator('.activitybar [aria-label*="Antigravity" i], .composite-bar [aria-label*="Antigravity" i]').first();
   await antigravityIcon.waitFor({ state: "visible", timeout: 30_000 });
   console.log("Google Antigravity activity bar icon visible");
 
   const agyFailures = [];
   const agyConsoleErrors = [];
+  let proxyDocSeen = false;
+  const proxyUrlRe = new RegExp(`^https://${host.replace(/\./g, "\\.")}/proxy/\\d+/`);
   const onResp = (res) => {
     const u = res.url();
+    if (proxyUrlRe.test(u) && res.status() === 200 && /\?extensionView=true/i.test(u)) {
+      proxyDocSeen = true;
+    }
     if (res.status() >= 400 && /main\.js|jetbox\.css|compiled_tailwind\.css|prism_bundle\.js/i.test(u)) {
       agyFailures.push(`HTTP ${res.status()} ${u}`);
     }
@@ -272,20 +277,35 @@ try {
   page.on("response", onResp);
   page.on("console", onConsole);
   try {
+    const iconState = await antigravityIcon.evaluate((el) => ({
+      ariaLabel: el.getAttribute("aria-label"),
+      ariaExpanded: el.getAttribute("aria-expanded"),
+      parentClass: el.parentElement?.className || "",
+    })).catch(() => null);
+    console.log("clicking Antigravity icon:", JSON.stringify(iconState));
     await antigravityIcon.click();
-    const portHostRe = new RegExp(`^https://\\d+-${host.replace(/\./g, "\\.")}/`);
+    const sameOriginRe = new RegExp(`^https://${host.replace(/\./g, "\\.")}/(?:proxy/\\d+/)?\\?`);
     let jetskiFrame = null;
-    const agyDeadline = Date.now() + 45_000;
+    const agyDeadline = Date.now() + 60_000;
     while (Date.now() < agyDeadline) {
-      jetskiFrame = page.frames().find((f) => f.name() === "jetski-frame" && portHostRe.test(f.url())) || null;
+      jetskiFrame =
+        page
+          .frames()
+          .find((f) => f.name() === "jetski-frame" && (proxyUrlRe.test(f.url()) || sameOriginRe.test(f.url()))) || null;
       if (jetskiFrame) break;
       await page.waitForTimeout(1_000);
     }
     if (!jetskiFrame) {
+      if (screenshotDir) {
+        await page.screenshot({ path: join(screenshotDir, "agy-timeout.png") });
+      }
       const seenFrames = page.frames().map((f) => `${f.name() || "(unnamed)"}:${f.url()}`).join(" | ");
-      throw new Error(`jetski-frame did not load on <port>-${host} within 45s (frames: ${seenFrames})`);
+      throw new Error(`jetski-frame did not load on ${host} path-proxy within 60s (frames: ${seenFrames})`);
     }
-    console.log("Antigravity jetski-frame loaded on subdomain:", jetskiFrame.url().split("#")[0]);
+    console.log("Antigravity jetski-frame loaded on path-proxy:", jetskiFrame.url().split("#")[0], `(proxyDocSeen=${proxyDocSeen})`);
+    if (!proxyDocSeen) {
+      errors.push(`Expected a 200 OK response from https://${host}/proxy/<port>/?extensionView=true`);
+    }
     await page.waitForTimeout(8_000);
     if (screenshotDir) {
       await page.screenshot({ path: join(screenshotDir, "agy-working.png") });
