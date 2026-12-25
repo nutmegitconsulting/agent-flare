@@ -5,7 +5,18 @@ import { useEffect, useState } from 'react'
 import { jsx, jsxs } from 'react/jsx-runtime'
 import * as pluginSdk from '@hermes/plugin-sdk'
 
-const { host, ROUTES_AREA, SIDEBAR_NAV_AREA } = pluginSdk
+const { host, queryClient, ROUTES_AREA, SIDEBAR_NAV_AREA } = pluginSdk
+
+const PROFILE_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/
+
+async function refreshHermesProfiles() {
+  try {
+    queryClient?.invalidateQueries?.()
+  } catch {}
+  try {
+    await host?.request?.('profiles.list', { include_sessions: false })
+  } catch {}
+}
 
 const POLL_MS = 60_000
 const REPORT_MS = 60_000
@@ -223,6 +234,7 @@ function ProfilesPage() {
   const [wiring, setWiring] = useState('')
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
+  const [createdProfile, setCreatedProfile] = useState('')
 
   const loadProfiles = async () => {
     setLoading(true)
@@ -249,7 +261,7 @@ function ProfilesPage() {
     const next = e.target.value
     setName(next)
     if (!cwdTouched) {
-      const clean = next.trim()
+      const clean = next.trim().toLowerCase()
       setCwd(clean ? `/workspace/${clean}` : '/workspace')
     }
   }
@@ -258,14 +270,32 @@ function ProfilesPage() {
     e.preventDefault()
     setError('')
     setNotice('')
-    const trimmedName = name.trim()
+    setCreatedProfile('')
+    const trimmedName = name.trim().toLowerCase()
     const trimmedCwd = cwd.trim()
-    if (!trimmedName) {
-      setError('Enter a profile name (letters, numbers, dashes, or underscores).')
+    if (!trimmedName || trimmedName === 'default' || !PROFILE_NAME_RE.test(trimmedName)) {
+      setError("Enter a lowercase profile name (letters, numbers, dashes, or underscores; not 'default').")
       return
     }
     setSubmitting(true)
     try {
+      const hermesRes = await fetch('/api/profiles', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', 'sec-fetch-site': 'same-origin' },
+        body: JSON.stringify({
+          name: trimmedName,
+          mirror_credentials: true,
+          share_auth: true
+        })
+      })
+      const hermesData = await hermesRes.json().catch(() => null)
+      if (!hermesRes.ok) {
+        setError(
+          (hermesData && (hermesData.detail || hermesData.error)) ||
+            `Failed to register profile in Hermes (${hermesRes.status}).`
+        )
+        return
+      }
       const res = await fetch('/__af/profiles', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -276,13 +306,15 @@ function ProfilesPage() {
       })
       const data = await res.json().catch(() => null)
       if (!res.ok || !data || !data.ok) {
-        setError((data && data.error) || `Failed to create profile (${res.status}).`)
+        setError((data && data.error) || `Failed to wire profile to sandbox (${res.status}).`)
         return
       }
-      setNotice(`Profile "${trimmedName}" is ready and wired to your shared dev sandbox. Reload Hermes to switch to it.`)
+      setCreatedProfile(trimmedName)
+      setNotice(`Profile "${trimmedName}" is ready and wired to your shared dev sandbox.`)
       setName('')
       setCwd('/workspace')
       setCwdTouched(false)
+      await refreshHermesProfiles()
       await loadProfiles()
     } catch {
       setError('Request failed. Check that your container is awake.')
@@ -307,6 +339,7 @@ function ProfilesPage() {
         return
       }
       setNotice(`Profile "${profileName}" is now wired to your shared dev sandbox.`)
+      await refreshHermesProfiles()
       await loadProfiles()
     } catch {
       setError(`Could not wire "${profileName}".`)
@@ -365,11 +398,24 @@ function ProfilesPage() {
               },
               children: [
                 jsx('span', { children: notice }),
-                jsx('button', {
-                  children: 'Reload Hermes',
-                  onClick: () => location.reload(),
-                  style: BTN_SECONDARY,
-                  type: 'button'
+                jsxs('div', {
+                  style: { display: 'flex', gap: 8, flexShrink: 0 },
+                  children: [
+                    createdProfile &&
+                      typeof host?.newChat === 'function' &&
+                      jsx('button', {
+                        children: 'Open Chat',
+                        onClick: () => host.newChat(createdProfile),
+                        style: BTN_SECONDARY,
+                        type: 'button'
+                      }),
+                    jsx('button', {
+                      children: 'Reload Hermes',
+                      onClick: () => location.reload(),
+                      style: BTN_SECONDARY,
+                      type: 'button'
+                    })
+                  ]
                 })
               ]
             }),

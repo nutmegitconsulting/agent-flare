@@ -291,6 +291,44 @@ class SandboxFs(unittest.TestCase):
         self.assertTrue((self.work / "kept" / "deeper").is_dir())
         self.assertFalse((self.work / "kept" / "node_modules").exists())
 
+    def test_syncs_native_inputs_and_skills_without_rate_limit_lag(self):
+        hermes_home = Path(os.environ["HERMES_HOME"])
+        native_dir = hermes_home / "cache" / "documents" / "native-inputs"
+        skills_dir = hermes_home / "skills"
+        shot1 = native_dir / ("a" * 64) / "shot1.png"
+        shot2 = native_dir / ("b" * 64) / "shot2.png"
+        skill = skills_dir / "demo" / "SKILL.md"
+        shot1.parent.mkdir(parents=True, exist_ok=True)
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        shot1.write_bytes(b"\x89PNG\r\n\x1a\nfirst")
+        skill.write_text("# demo skill\n")
+
+        sync_base = Path(self.tmp.name) / "synced-hermes"
+        old_base = self.plugin._SYNC_BASE
+        self.plugin._SYNC_BASE = str(sync_base)
+        self.addCleanup(setattr, self.plugin, "_SYNC_BASE", old_base)
+        self.addCleanup(shutil.rmtree, hermes_home / "cache", True)
+        self.addCleanup(shutil.rmtree, skills_dir, True)
+        self.addCleanup(shutil.rmtree, sync_base, True)
+
+        entries = self.plugin._sync_files()
+        entry_cls = self.plugin._load_sync_entry_cls()
+        if entry_cls is not None:
+            by_remote = {e.remote_path: e for e in entries}
+            self.assertEqual(by_remote[str(sync_base / "skills/demo/SKILL.md")].skill_path, "demo/SKILL.md")
+            self.assertIsNone(by_remote[str(sync_base / "cache/documents/native-inputs" / ("a" * 64) / "shot1.png")].skill_path)
+
+        env = self.plugin.CloudflareSandboxEnvironment(cwd=str(self.work), timeout=30, sync_files=True)
+        self.assertIsNotNone(env._sync_manager)
+        self.assertEqual((sync_base / "cache/documents/native-inputs" / ("a" * 64) / "shot1.png").read_bytes(), b"\x89PNG\r\n\x1a\nfirst")
+        self.assertEqual((sync_base / "skills/demo/SKILL.md").read_text(), "# demo skill\n")
+
+        # A screenshot dropped immediately after init must sync before the next command without waiting 5s.
+        shot2.parent.mkdir(parents=True, exist_ok=True)
+        shot2.write_bytes(b"\x89PNG\r\n\x1a\nsecond")
+        env._before_execute()
+        self.assertEqual((sync_base / "cache/documents/native-inputs" / ("b" * 64) / "shot2.png").read_bytes(), b"\x89PNG\r\n\x1a\nsecond")
+
 
 if __name__ == "__main__":
     unittest.main()

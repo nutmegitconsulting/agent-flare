@@ -519,6 +519,90 @@ class Apply(Base):
         with self.assertRaises(ValueError):
             self.bundle(template={"name": "t", "files": [{"path": "/etc/x", "content": b64("x")}]})
 
+    def test_create_and_list_profiles_normalizes_and_forces_sandbox(self):
+        from ruamel.yaml import YAML
+        yaml = YAML()
+        self.bundle(env={"GW_KEY": "t", "OPENAI_BASE_URL": "https://ai.internal/v1", "OPENAI_API_KEY": "k"},
+                    provider_candidates=[self.GW],
+                    config_yaml="custom_providers:\n- name: gw\n  base_url: b\n  key_env: GW_KEY\n",
+                    dev_sandbox=True)
+
+        with self.assertRaises(ValueError):
+            af_state.create_profile(self.home, "default")
+        with self.assertRaises(ValueError):
+            af_state.create_profile(self.home, "bad name!")
+
+        # Pre-seed a profile with local backend and disabled cloudflare-sandbox plugin
+        profile_dir = self.home / "profiles" / "client-api"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text(
+            "plugins:\n  disabled:\n    - cloudflare-sandbox\nterminal:\n  backend: local\n"
+        )
+        # Also create an empty directory without identity markers that must be ignored by list_profiles
+        (self.home / "profiles" / "ghost-empty").mkdir(parents=True)
+
+        created = af_state.create_profile(self.home, "Client-API", "/workspace/client-api")
+        self.assertTrue(created["ok"])
+        self.assertEqual(created["profile"], "client-api")
+        self.assertEqual(created["cwd"], "/workspace/client-api")
+
+        cfg = yaml.load((profile_dir / "config.yaml").read_text())
+        self.assertIn("cloudflare-sandbox", cfg["plugins"]["enabled"])
+        self.assertNotIn("cloudflare-sandbox", cfg["plugins"].get("disabled", []))
+        self.assertEqual(cfg["terminal"]["backend"], "cloudflare_sandbox")
+        self.assertEqual(cfg["terminal"]["cwd"], "/workspace/client-api")
+        self.assertEqual(cfg["model"]["provider"], "gw")
+        self.assertEqual(cfg["custom_providers"][0]["name"], "gw")
+
+        env_text = (profile_dir / ".env").read_text()
+        self.assertIn("CF_DEV_SANDBOX_URL=http://cfsandbox.internal", env_text)
+        self.assertIn("OPENAI_BASE_URL=https://ai.internal/v1", env_text)
+
+        # Fresh profile creates standard Hermes directories
+        fresh = af_state.create_profile(self.home, "Fresh_One", "/workspace/fresh")
+        self.assertTrue(fresh["ok"])
+        self.assertEqual(fresh["profile"], "fresh_one")
+        for subdir in af_state._PROFILE_DIRS:
+            self.assertTrue((self.home / "profiles" / "fresh_one" / subdir).is_dir(), subdir)
+
+        listed = af_state.list_profiles(self.home)
+        self.assertEqual([p["name"] for p in listed["profiles"]], ["client-api", "fresh_one"])
+        self.assertTrue(all(p["sandbox_enabled"] for p in listed["profiles"]))
+
+    def test_kanban_defaults_seed_once_and_respect_user_opt_out(self):
+        from ruamel.yaml import YAML
+        yaml = YAML()
+        initial_yaml = "platform_toolsets:\n  cli:\n  - file\n  - terminal\n"
+        report = self.bundle(config_yaml=initial_yaml, dev_sandbox=True)
+        self.assertTrue(report["kanban_seeded"])
+
+        cfg = self.config()
+        self.assertEqual(cfg["kanban"]["dispatch_in_gateway"], True)
+        self.assertEqual(cfg["kanban"]["dispatch_interval_seconds"], 5)
+        self.assertEqual(cfg["platform_toolsets"]["cli"], ["file", "terminal", "kanban"])
+
+        marker = json.loads((self.home / af_state.TEMPLATE_MARKER).read_text())
+        self.assertTrue(marker["kanban_seeded"])
+
+        # Subsequent boot after user disables kanban and changes interval must preserve their choices.
+        opted_out_yaml = (
+            "platform_toolsets:\n  cli:\n  - file\n  - terminal\n"
+            "kanban:\n  dispatch_in_gateway: false\n  dispatch_interval_seconds: 60\n"
+        )
+        self.bundle(config_yaml=opted_out_yaml, dev_sandbox=True)
+        cfg2 = self.config()
+        self.assertEqual(cfg2["kanban"]["dispatch_in_gateway"], False)
+        self.assertEqual(cfg2["kanban"]["dispatch_interval_seconds"], 60)
+        self.assertEqual(cfg2["platform_toolsets"]["cli"], ["file", "terminal"])
+
+        # create_profile preserves existing platform_toolsets.cli and adds kanban.
+        profile_dir = self.home / "profiles" / "kb-worker"
+        profile_dir.mkdir(parents=True)
+        (profile_dir / "config.yaml").write_text("platform_toolsets:\n  cli:\n  - file\n  - terminal\n")
+        af_state.create_profile(self.home, "kb-worker", "/workspace/kb-worker")
+        prof_cfg = yaml.load((profile_dir / "config.yaml").read_text())
+        self.assertEqual(prof_cfg["platform_toolsets"]["cli"], ["file", "terminal", "kanban"])
+
 
 if __name__ == "__main__":
     unittest.main()
