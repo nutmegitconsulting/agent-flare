@@ -106,9 +106,18 @@ class CloudflareAccessProvider(DashboardAuthProvider):
             raise InvalidCodeError("sign-in code is invalid or expired")
         return self._session(identity)
 
+    def issued_to_native_app(self, *, token: str) -> bool:
+        """Admit short-lived Worker-minted s2s bearer tokens (e.g., KanbanGateway) without
+        allowing browser-issued 'at' cookies to be replayed as standalone bearers."""
+        try:
+            identity = _load_identity()
+        except Exception:
+            return False
+        return self._read(token, "s2s", identity) is not None
+
     def verify_session(self, *, access_token: str) -> Optional[Session]:
         identity = _load_identity()
-        claims = self._read(access_token, "at", identity)
+        claims = self._read(access_token, "at", identity) or self._read(access_token, "s2s", identity)
         if claims is None:
             return None
         return Session(

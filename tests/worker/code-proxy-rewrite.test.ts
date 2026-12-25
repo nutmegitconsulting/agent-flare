@@ -129,6 +129,20 @@ describe("code-proxy-rewrite", () => {
     expect(appendFrameAncestors(once, "https://code-dev.hermes-test.app")).toBe(once);
     expect(appendFrameAncestors("default-src 'self'", "https://code-dev.hermes-test.app")).toBe("default-src 'self'");
     expect(appendFrameAncestors(null, "https://code-dev.hermes-test.app")).toBeNull();
+    expect(appendFrameAncestors("frame-ancestors 'none'; img-src 'self'", "https://agents.example.com")).toBe(
+      "frame-ancestors https://agents.example.com; img-src 'self'",
+    );
+    expect(appendFrameAncestors("frame-ancestors 'none' 'self'", "https://agents.example.com")).toBe(
+      "frame-ancestors 'self' https://agents.example.com",
+    );
+  });
+
+  it("can disable history.replaceState inside iframes for /agy-hub", () => {
+    const html = '<html><head></head><body><script src="/main.js"></script></body></html>';
+    const out = rewriteProxyHtml(html, "/agy-hub", null, { replaceHistoryInIframe: false });
+    expect(out).toContain('src="/agy-hub/main.js"');
+    expect(out).toContain('const P="/agy-hub"');
+    expect(out).not.toContain("history.replaceState");
   });
 
   it("shim rewrites same-origin fetch, Request, XHR, WebSocket, and preserves external origins", () => {
