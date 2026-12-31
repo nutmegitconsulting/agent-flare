@@ -11,6 +11,7 @@
   // No workers.dev route: every request must arrive through Access on your hostname.
   "workers_dev": false,
   "preview_urls": false,
+  "observability": { "enabled": true },
   "routes": [
     { "pattern": "agents.example.com", "custom_domain": true }
     // BEGIN_CODE_ROUTE
