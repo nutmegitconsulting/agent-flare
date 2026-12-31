@@ -305,4 +305,85 @@ describe("code-proxy-rewrite", () => {
       "./sub/a.js",
     ]);
   });
+
+  it("closes open proxied WebSockets and blocks reconnects when parked via same-origin message or window.top", () => {
+    const setup = (topParked = false) => {
+      const created: Array<{ url: string; close: ReturnType<typeof vi.fn> }> = [];
+      const listeners = new Map<string, Array<(ev: unknown) => void>>();
+
+      class MockWS {
+        static CONNECTING = 0;
+        static OPEN = 1;
+        static CLOSING = 2;
+        static CLOSED = 3;
+        url: string;
+        readyState = 1;
+        close = vi.fn(() => {
+          this.readyState = 3;
+        });
+        addEventListener = vi.fn();
+        constructor(url: string) {
+          this.url = url;
+          created.push(this);
+        }
+      }
+
+      const win: Record<string, unknown> = {
+        location: {
+          host: "code.example.com",
+          origin: "https://code.example.com",
+          pathname: "/proxy/40575/",
+          search: "",
+          hash: "",
+          href: "https://code.example.com/proxy/40575/",
+        },
+        top: { __afSandboxParked: topParked },
+        WebSocket: MockWS,
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type)!.push(fn);
+        },
+        URL,
+      };
+      win.window = win;
+      win.self = win;
+      vm.runInContext(buildCodeProxyShimScript("/proxy/40575"), vm.createContext(win));
+      return {
+        created,
+        listeners,
+        WebSocket: win.WebSocket as new (u: string) => { url: string; readyState: number; CLOSED: number },
+      };
+    };
+
+    // Case 1: parked via same-origin postMessage; cross-origin messages are ignored.
+    const msgCase = setup(false);
+    const active = new msgCase.WebSocket("wss://code.example.com/connect-websocket");
+    expect(msgCase.created).toHaveLength(1);
+    expect(active.readyState).toBe(1);
+
+    for (const fn of msgCase.listeners.get("message") ?? []) {
+      fn({ origin: "https://evil.test", data: { type: "af-sandbox-parked", parked: true } });
+    }
+    expect(msgCase.created[0].close).not.toHaveBeenCalled();
+
+    for (const fn of msgCase.listeners.get("message") ?? []) {
+      fn({ origin: "https://code.example.com", data: { type: "af-sandbox-parked", parked: true } });
+    }
+    expect(msgCase.created[0].close).toHaveBeenCalledWith(1000, "sandbox-parked");
+
+    const blocked = new msgCase.WebSocket("wss://code.example.com/connect-websocket");
+    expect(msgCase.created).toHaveLength(1);
+    expect(blocked.readyState).toBe(3);
+
+    // Cross-origin WebSocket is still permitted.
+    new msgCase.WebSocket("wss://external.test/ws");
+    expect(msgCase.created).toHaveLength(2);
+
+    // Case 2: already parked via window.top.__afSandboxParked.
+    const topCase = setup(true);
+    const stub = new topCase.WebSocket("wss://code.example.com/connect-websocket");
+    expect(topCase.created).toHaveLength(0);
+    expect(stub.readyState).toBe(3);
+    expect(stub.CLOSED).toBe(3);
+  });
 });

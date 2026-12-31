@@ -388,6 +388,21 @@ export const CODE_WATCHDOG_JS = String.raw`(() => {
     const firstTime = !plannedStop;
     plannedStop = true;
     parkedReason = reason || "idle";
+    window.__afSandboxParked = true;
+
+    try {
+      const frames = document.querySelectorAll("iframe");
+      for (const frame of frames) {
+        try {
+          if (frame.contentWindow) {
+            frame.contentWindow.postMessage(
+              { type: "af-sandbox-parked", parked: true },
+              window.location.origin,
+            );
+          }
+        } catch {}
+      }
+    } catch {}
 
     if (firstTime) {
       for (const ws of [...activeSockets]) {
@@ -450,6 +465,18 @@ export const CODE_WATCHDOG_JS = String.raw`(() => {
       scheduleNextPoll(nextDelay);
     }
   }
+
+  window.addEventListener("message", (ev) => {
+    if (!ev || ev.origin !== window.location.origin) return;
+    if (ev.data && ev.data.type === "af-sandbox-parked-query" && ev.source) {
+      try {
+        ev.source.postMessage(
+          { type: "af-sandbox-parked", parked: plannedStop },
+          window.location.origin,
+        );
+      } catch {}
+    }
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden) void checkStatus("visibility");
