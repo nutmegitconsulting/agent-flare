@@ -386,4 +386,96 @@ describe("code-proxy-rewrite", () => {
     expect(stub.readyState).toBe(3);
     expect(stub.CLOSED).toBe(3);
   });
+
+  it("blocks proxied fetch, XHR, EventSource, and sendBeacon when parked while allowing /__af/* and external origins", () => {
+    const fetchCalls: string[] = [];
+    const xhrOpenCalls: string[] = [];
+    const xhrSendCalls: unknown[] = [];
+    const esCalls: string[] = [];
+    const beaconCalls: string[] = [];
+
+    class MockRequest {
+      url: string;
+      constructor(input: unknown) {
+        this.url = String(input);
+      }
+    }
+    class MockXHR {
+      open(method: string, url: string) {
+        xhrOpenCalls.push(`${method} ${url}`);
+      }
+      send(body?: unknown) {
+        xhrSendCalls.push(body ?? null);
+      }
+    }
+    class MockES {
+      url: string;
+      readyState = 1;
+      constructor(url: string) {
+        this.url = url;
+        esCalls.push(url);
+      }
+    }
+
+    const win: Record<string, unknown> = {
+      location: {
+        host: "code.example.com",
+        origin: "https://code.example.com",
+        pathname: "/proxy/40575/",
+        search: "",
+        hash: "",
+        href: "https://code.example.com/proxy/40575/",
+      },
+      top: { __afSandboxParked: true },
+      Request: MockRequest,
+      fetch: (input: unknown) => {
+        fetchCalls.push(typeof input === "string" ? input : (input as { url: string }).url);
+        return Promise.resolve("ok");
+      },
+      XMLHttpRequest: MockXHR,
+      EventSource: MockES,
+      navigator: {
+        sendBeacon: (url: string) => {
+          beaconCalls.push(url);
+          return true;
+        },
+      },
+      URL,
+    };
+    win.window = win;
+    win.self = win;
+    vm.runInContext(buildCodeProxyShimScript("/proxy/40575"), vm.createContext(win));
+
+    const W = win as {
+      fetch: (i: unknown) => Promise<unknown>;
+      Request: new (i: unknown) => { url: string };
+      XMLHttpRequest: new () => { open: (m: string, u: string) => void; send: (b?: unknown) => void };
+      EventSource: new (u: string) => { url: string; readyState: number; CLOSED: number };
+      navigator: { sendBeacon: (u: string) => boolean };
+    };
+
+    const p1 = W.fetch("/connect-websocket");
+    const p2 = W.fetch(new W.Request("/exa/Call"));
+    expect(typeof p1.then).toBe("function");
+    expect(typeof p2.then).toBe("function");
+    expect(fetchCalls).toEqual([]);
+
+    W.fetch("/__af/code/status");
+    W.fetch("https://external.test/x");
+    expect(fetchCalls).toEqual(["/__af/code/status", "https://external.test/x"]);
+
+    const xhr = new W.XMLHttpRequest();
+    xhr.open("GET", "/connect-websocket");
+    xhr.send();
+    expect(xhrOpenCalls).toEqual([]);
+    expect(xhrSendCalls).toEqual([]);
+
+    const es = new W.EventSource("/events");
+    expect(esCalls).toEqual([]);
+    expect(es.readyState).toBe(2);
+    expect(es.CLOSED).toBe(2);
+
+    expect(W.navigator.sendBeacon("/beacon")).toBe(false);
+    expect(beaconCalls).toEqual([]);
+  });
 });
